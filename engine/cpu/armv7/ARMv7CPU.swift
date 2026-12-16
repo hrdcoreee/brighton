@@ -874,7 +874,7 @@ final class ARMv7CPU: CPU {
 
     /// the ASIDs that have entries in the TLB since its last full flush, one bit each. A page invalidation looks at the slot
     /// of each of them instead of all 256: XNU invalidates pages over a thousand times a second while the UI animates
-    private let usedASIDs: UnsafeMutablePointer<UInt64> = {
+    let usedASIDs: UnsafeMutablePointer<UInt64> = {
         let words = UnsafeMutablePointer<UInt64>.allocate(capacity: 4)
         words.initialize(repeating: 0, count: 4)
         return words
@@ -957,6 +957,13 @@ final class ARMv7CPU: CPU {
                 tlbTags[bank * Self.tlbEntries + index] = 0
             }
         }
+        instructionCache.forgetPage()
+    }
+
+    /// the rust interpreter dropped pages from the TLB itself (see `brighton_tlb.invalidated`): what
+    /// `invalidateTLB(page:)` does besides
+    func noteTLBInvalidated() {
+        tlbGeneration &+= 1
         instructionCache.forgetPage()
     }
 
