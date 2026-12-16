@@ -3,6 +3,13 @@ import 'package:flutter/material.dart';
 import 'desktop_guest.dart';
 import 'localization.dart';
 
+/// width / height of the drawn device, for a window sized to it
+double desktopDeviceAspect(DesktopGuest profile, {bool landscape = false}) {
+  final geometry = _FrameGeometry(profile);
+  final aspect = geometry.width / geometry.height;
+  return landscape ? 1 / aspect : aspect;
+}
+
 class DesktopDeviceFrame extends StatelessWidget {
   const DesktopDeviceFrame({
     super.key,
@@ -105,6 +112,8 @@ class _FrameGeometry {
       ? 242.8
       : older
       ? 110
+      : profile.tall
+      ? 111 + 49.4 * (profile.height - 960) / profile.width
       : 111;
   double get width => bodyWidth + 8;
   double get height => bodyHeight + 1.4;

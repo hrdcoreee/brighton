@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 enum DesktopGuest {
   ios6('iOS 6.1.6', '10B500', 'iPod4,1', 640, 960),
+  // the same iOS 6 disk on a 4-inch 640 x 1136 panel, the iPhone 5 size iOS 6 lays out for
+  ios6tall('iOS 6.1.6 · 4″', '10B500', 'iPod4,1', 640, 1136),
   ios5('iOS 5.1.1', '9B206', 'iPad1,1', 768, 1024),
   ios3('iPhone OS 3.1.1', '7C145', 'iPod3,1', 320, 480);
 
@@ -17,6 +19,9 @@ enum DesktopGuest {
 
   final String release, build, device;
   final int width, height;
+
+  /// a 4-inch panel: the runtime is told its height
+  bool get tall => height * 5 > width * 8;
 
   static Future<DesktopGuest> fromTree(File tree) async {
     final input = await tree.open();
@@ -152,7 +157,7 @@ Future<String> prepareDesktopGuest({
   try {
     await lock.lock(FileLock.exclusive);
     if (await Directory(path).exists()) {
-      if (await DesktopGuest.fromTree(File('$path/tree.bin')) != profile) {
+      if ((await DesktopGuest.fromTree(File('$path/tree.bin'))).device != profile.device) {
         throw FileSystemException(
           'guest profile does not match the saved disk',
           path,
