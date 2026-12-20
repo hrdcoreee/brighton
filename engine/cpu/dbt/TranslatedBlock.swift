@@ -41,6 +41,23 @@ struct TranslatedBlock {
 
     /// the words of the block started at region word `start`
     func placed(at start: Int) -> [UInt32] {
+        #if arch(x86_64)
+        // indices are bytes of the block, targets bytes of the region
+        var bytes = words.withUnsafeBytes { Array($0) }
+        let base = start * 4
+        func put(_ value: UInt32, at offset: Int) {
+            for index in 0..<4 { bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (8 * index)) }
+        }
+        for relocation in relocations {
+            switch relocation {
+            case .branch(let index, let target):
+                put(UInt32(truncatingIfNeeded: target - (base + index + 4)), at: index)
+            case .slot(let index, let local):
+                put(UInt32(truncatingIfNeeded: base + local), at: index)
+            }
+        }
+        return bytes.withUnsafeBytes { Array($0.bindMemory(to: UInt32.self)) }
+        #else
         var placed = words
         for relocation in relocations {
             switch relocation {
@@ -55,5 +72,6 @@ struct TranslatedBlock {
             }
         }
         return placed
+        #endif
     }
 }
