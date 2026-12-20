@@ -21,6 +21,10 @@ jobs:
             arch: x64
             runner: ubuntu-24.04
             extension: tar.gz
+          - host: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            extension: tar.gz
           - host: windows
             arch: x64
             runner: windows-2022
@@ -48,12 +52,25 @@ jobs:
           python-version: '3.12'
       - if: matrix.host == 'windows'
         uses: ilammy/msvc-dev-cmd@v1
-      - if: matrix.host != 'macos'
+      - if: matrix.host == 'linux' && matrix.arch == 'arm64'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://download.swift.org/swift-6.4.0-release/ubuntu2404-aarch64/swift-6.4.0-RELEASE/swift-6.4.0-RELEASE-ubuntu24.04-aarch64.tar.gz -o swift.tar.gz
+          echo '21eacfe571194717d269cc1e0030533bbee6131dfde82cd4f9cfbc2512e354a9  swift.tar.gz' | sha256sum -c -
+          mkdir swift
+          tar -xzf swift.tar.gz --strip-components=1 -C swift
+          echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
+          # flutter 3.35.7 ships only an x64 archive for linux
+          git clone --depth 1 --branch 3.35.7 https://github.com/flutter/flutter.git flutter
+          test "$(git -C flutter rev-parse HEAD)" = adc901062556672b4138e18a4dc62a4be8f4b3c2
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - if: matrix.host != 'macos' && (matrix.host != 'linux' || matrix.arch == 'x64')
         uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
         with:
           swift-version: swift-6.4.0-release
           swift-build: 6.4.0-RELEASE
-      - uses: subosito/flutter-action@v2
+      - if: matrix.host != 'linux' || matrix.arch != 'arm64'
+        uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.35.7'
       - if: matrix.host == 'linux'
@@ -131,7 +148,7 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          for suffix in linux-x64.tar.gz windows-x64.zip macos-arm64.dmg macos-x64.dmg; do
+          for suffix in linux-arm64.tar.gz linux-x64.tar.gz windows-x64.zip macos-arm64.dmg macos-x64.dmg; do
             test -s "Brighton-$GITHUB_REF_NAME-$suffix"
           done
           sha256sum *.tar.gz *.zip *.dmg > SHA256SUMS.txt

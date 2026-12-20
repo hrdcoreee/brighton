@@ -7,6 +7,7 @@ the app version comes from `app/flutter/pubspec.yaml`.
 | host | artifact in `build/dist/` |
 | --- | --- |
 | android | `Brighton-v2.0.0-stable.apk` |
+| linux | `Brighton-v2.0.0-stable-linux-arm64.tar.gz` |
 | linux | `Brighton-v2.0.0-stable-linux-x64.tar.gz` |
 | macos | `Brighton-v2.0.0-stable-macos-arm64.dmg` |
 | macos | `Brighton-v2.0.0-stable-macos-x64.dmg` |
@@ -21,10 +22,10 @@ firmware preparation and first launch.
 
 the [build workflow](../../.github/workflows/build.yml) runs on pull requests,
 pushes to main, version tags and manual runs. download the package for each
-host from the run. macos builds separately for arm64 and x64.
+host from the run. linux and macos build separately for arm64 and x64.
 
 pushing a version tag matching the app version creates a github release
-with the four desktop packages and `SHA256SUMS.txt`. the debug apk stays
+with the five desktop packages and `SHA256SUMS.txt`. the debug apk stays
 in actions. tags ending in `-stable` mark stable releases.
 
 ## android
