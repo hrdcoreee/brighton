@@ -495,7 +495,10 @@ class _DesktopConsoleState extends State<DesktopConsole> {
       _activePath = path;
       final profile = guest.isEmpty
           ? selected
-          : await DesktopGuest.fromTree(File('$path/tree.bin'));
+          : await DesktopGuest.fromTree(
+              File('$path/tree.bin'),
+              preferred: selected,
+            );
       if (!mounted) return;
       setState(() {
         _activeGuest = profile;

@@ -4,7 +4,7 @@ import 'dart:typed_data';
 
 enum DesktopGuest {
   ios6('iOS 6.1.6', '10B500', 'iPod4,1', 640, 960),
-  // the same iOS 6 disk on a 4-inch 640 x 1136 panel, the iPhone 5 size iOS 6 lays out for
+  // both panel sizes share the same disk and device tree
   ios6tall('iOS 6.1.6 · 4″', '10B500', 'iPod4,1', 640, 1136),
   ios5('iOS 5.1.1', '9B206', 'iPad1,1', 768, 1024),
   ios3('iPhone OS 3.1.1', '7C145', 'iPod3,1', 320, 480);
@@ -23,7 +23,10 @@ enum DesktopGuest {
   /// a 4-inch panel: the runtime is told its height
   bool get tall => height * 5 > width * 8;
 
-  static Future<DesktopGuest> fromTree(File tree) async {
+  static Future<DesktopGuest> fromTree(
+    File tree, {
+    DesktopGuest? preferred,
+  }) async {
     final input = await tree.open();
     try {
       final length = await input.length();
@@ -56,6 +59,7 @@ enum DesktopGuest {
           model = _string(bytes, start, start + size);
         }
       }
+      if (preferred != null && preferred.device == model) return preferred;
       for (final guest in values) {
         if (guest.device == model) return guest;
       }
