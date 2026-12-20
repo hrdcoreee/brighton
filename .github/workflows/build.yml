@@ -116,9 +116,12 @@ jobs:
           export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
           export BRIGHTON_NDK="$ANDROID_HOME/ndk/28.2.13676358"
           export BRIGHTON_SWIFT_SDK=swift-6.4.0-RELEASE_android
-          swift sdk install "https://download.swift.org/swift-6.4.0-release/android-sdk/swift-6.4.0-RELEASE/$BRIGHTON_SWIFT_SDK.artifactbundle.tar.gz" \
-            --checksum 21fb555122a3d801ad943d48df7ebffdd8824de61c25c180bb792d3edaee0b43
-          ANDROID_NDK_HOME="$BRIGHTON_NDK" bash "$HOME/.swiftpm/swift-sdks/$BRIGHTON_SWIFT_SDK.artifactbundle/swift-android/scripts/setup-android-sdk.sh"
+          export BRIGHTON_SWIFT_SDKS="$RUNNER_TEMP/swift-sdks"
+          mkdir -p "$BRIGHTON_SWIFT_SDKS"
+          curl -fsSL "https://download.swift.org/swift-6.4.0-release/android-sdk/swift-6.4.0-RELEASE/$BRIGHTON_SWIFT_SDK.artifactbundle.tar.gz" -o android-sdk.tar.gz
+          echo '21fb555122a3d801ad943d48df7ebffdd8824de61c25c180bb792d3edaee0b43  android-sdk.tar.gz' | sha256sum -c -
+          tar xzf android-sdk.tar.gz -C "$BRIGHTON_SWIFT_SDKS"
+          ANDROID_NDK_HOME="$BRIGHTON_NDK" bash "$BRIGHTON_SWIFT_SDKS/$BRIGHTON_SWIFT_SDK.artifactbundle/swift-android/scripts/setup-android-sdk.sh"
           rustup target add aarch64-linux-android
           curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz -o openssl.tar.gz
           echo '809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03  openssl.tar.gz' | sha256sum -c -
