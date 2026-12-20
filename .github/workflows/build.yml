@@ -115,6 +115,9 @@ jobs:
         run: |
           export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
           export BRIGHTON_NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          llvm="$BRIGHTON_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export BRIGHTON_AR="$llvm/llvm-ar" BRIGHTON_RANLIB="$llvm/llvm-ranlib"
+          export BRIGHTON_CC="$llvm/clang"
           export BRIGHTON_SWIFT_SDK=swift-6.4.0-RELEASE_android
           export BRIGHTON_SWIFT_SDKS="$RUNNER_TEMP/swift-sdks"
           mkdir -p "$BRIGHTON_SWIFT_SDKS"
