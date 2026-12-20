@@ -1,0 +1,611 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.35.7'
+  ANGLE_TAG: 'a96fca8'
+  ANGLE_REV: 'a96fca8d5ee2ca61e8de419e38cd577579281c9e'
+  ZLIB_VERSION: '1.3.1'
+  SWIFT_VERSION: 'swift-6.4.3-release'
+  SWIFT_BUILD: '6.4.3-RELEASE'
+
+jobs:
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            rust_target: aarch64-apple-darwin
+          - arch: x64
+            runner: macos-15-intel
+            rust_target: x86_64-apple-darwin
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set release tag
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "RELEASE_TAG=${{ github.ref_name }}" >> "$GITHUB_ENV"
+          else
+            echo "RELEASE_TAG=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Setup Swift
+        uses: compnerd/gha-setup-swift@v0.5.1
+        with:
+          swift-version: ${{ env.SWIFT_VERSION }}
+          swift-build: ${{ env.SWIFT_BUILD }}
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Prepare ANGLE SDK
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          raw="$RUNNER_TEMP/angle-raw"
+          sdk="$RUNNER_TEMP/angle-sdk"
+          tarball="$RUNNER_TEMP/angle-macos-${ARCH}.tar.gz"
+          url="https://github.com/yorickreum/angle-libs/releases/download/${ANGLE_TAG}/angle-macos-${ARCH}-${ANGLE_REV}.tar.gz"
+
+          rm -rf "$raw" "$sdk"
+          mkdir -p "$raw" "$sdk/lib"
+
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$url" -o "$tarball"
+          tar -xzf "$tarball" -C "$raw"
+
+          src="$raw/angle-macos-${ARCH}-${ANGLE_REV}"
+          # angle-libs places the dylibs at the archive root; stage them under lib/ for build.py.
+          cp -R "$src/include" "$sdk/include"
+          cp -P "$src/libEGL.dylib" "$src/libGLESv2.dylib" "$sdk/lib/"
+
+          for req in \
+            "$sdk/include/EGL/egl.h" \
+            "$sdk/include/GLES3/gl31.h" \
+            "$sdk/lib/libEGL.dylib" \
+            "$sdk/lib/libGLESv2.dylib"; do
+            test -f "$req" || { echo "missing ANGLE file: $req" >&2; exit 1; }
+          done
+
+          echo "BRIGHTON_GRAPHICS=$sdk" >> "$GITHUB_ENV"
+
+      - name: Build and package macOS DMG
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/dist
+          stage=$(mktemp -d "$PWD/build/dist/macos.XXXXXX")
+          name="Brighton-${RELEASE_TAG}-macos-${ARCH}"
+          mkdir -p "$stage/image"
+
+          "$(xcrun --find swiftc)" --version
+          "$(xcrun --find clang)" --version
+
+          python3 -B -m macos --output "$stage/runtime" \
+            --cc "$(xcrun --find clang)" \
+            --swift "$(xcrun --find swiftc)" \
+            --graphics "$BRIGHTON_GRAPHICS"
+
+          (
+            cd app/flutter
+            env -u TOOLCHAINS flutter pub get
+            env -u TOOLCHAINS flutter build macos --release
+          )
+
+          app="$stage/image/brighton.app"
+          ditto app/flutter/build/macos/Build/Products/Release/brighton.app "$app"
+          mv "$stage/runtime" "$app/Contents/MacOS/runtime"
+
+          # Keep scripts and guest ARMv7 binaries out of Contents/MacOS so codesign only seals host Mach-Os.
+          mv "$app/Contents/MacOS/runtime/ios-tools" "$app/Contents/Resources/ios-tools"
+          mv "$app/Contents/MacOS/runtime/scripts" "$app/Contents/Resources/scripts"
+          ln -s ../../Resources/ios-tools "$app/Contents/MacOS/runtime/ios-tools"
+          ln -s ../../Resources/scripts "$app/Contents/MacOS/runtime/scripts"
+
+          test -f "$app/Contents/MacOS/runtime/scripts/prepare_ios.py"
+          test -f "$app/Contents/MacOS/runtime/scripts/stage_cydia.py"
+          test -f "$app/Contents/MacOS/runtime/ios-tools/cydia/bootstrap.sh"
+          test -f "$app/Contents/MacOS/runtime/ios-tools/prebuilt/brighton_netd_desktop.bin"
+
+          lipo "$app/Contents/MacOS/brighton" -verify_arch "$(uname -m)"
+          lipo "$app/Contents/MacOS/runtime/brighton-desktop" -verify_arch "$(uname -m)"
+
+          xattr -cr "$app"
+          codesign --force --sign - \
+            --entitlements app/flutter/macos/Runner/Release.entitlements "$app"
+          codesign --verify --deep --strict "$app"
+
+          dmg="$stage/$name.dmg"
+          created=0
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "Brighton ${RELEASE_TAG}" -srcfolder "$stage/image" -format UDZO "$dmg"; then
+              created=1
+              break
+            fi
+            echo "hdiutil create attempt ${attempt} failed; retrying..." >&2
+            rm -f "$dmg"
+            sleep 5
+          done
+          test "$created" -eq 1
+
+          hdiutil verify "$dmg"
+          mv "$dmg" "build/dist/$name.dmg"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: brighton-macos-${{ matrix.arch }}
+          path: build/dist/Brighton-*-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows (x64)
+    # Flutter 3.35.7 requires Visual Studio 2022; windows-2025 now uses win25-vs2026 (VS 18).
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set release tag
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            "RELEASE_TAG=${{ github.ref_name }}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+            "RELEASE_TAG=dev-$shortSha" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      # compnerd/gha-setup-swift resets Path= in GITHUB_ENV, so it must run before other toolchain actions.
+      - name: Setup Swift
+        uses: compnerd/gha-setup-swift@v0.5.1
+        with:
+          swift-version: ${{ env.SWIFT_VERSION }}
+          swift-build: ${{ env.SWIFT_BUILD }}
+          build_arch: amd64
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Prepare ANGLE SDK
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $raw = Join-Path $env:RUNNER_TEMP 'angle-raw'
+          $sdk = Join-Path $env:RUNNER_TEMP 'angle-sdk'
+          $tarball = Join-Path $env:RUNNER_TEMP 'angle-windows-x64.tar.gz'
+          $url = "https://github.com/yorickreum/angle-libs/releases/download/$($env:ANGLE_TAG)/angle-windows-x64-$($env:ANGLE_REV).tar.gz"
+
+          if (Test-Path -LiteralPath $raw) { Remove-Item -LiteralPath $raw -Recurse -Force }
+          if (Test-Path -LiteralPath $sdk) { Remove-Item -LiteralPath $sdk -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $raw, (Join-Path $sdk 'bin'), (Join-Path $sdk 'lib') | Out-Null
+
+          curl.exe -fsSL --retry 5 --retry-delay 5 --retry-all-errors $url -o $tarball
+          tar.exe -xzf $tarball -C $raw
+
+          $src = Join-Path $raw "angle-windows-x64-$($env:ANGLE_REV)"
+          Copy-Item -LiteralPath (Join-Path $src 'include') -Destination (Join-Path $sdk 'include') -Recurse
+
+          # angle-libs ships DLLs without MSVC import libraries; generate .lib files from exports.
+          foreach ($dllName in @('libEGL', 'libGLESv2')) {
+            $dllSrc = Join-Path $src "$dllName.dll"
+            $dllDst = Join-Path $sdk "bin\$dllName.dll"
+            Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
+
+            $bytes = [System.IO.File]::ReadAllBytes($dllDst)
+            $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+            $magic = [BitConverter]::ToUInt16($bytes, $peOff + 24)
+            $numSec = [BitConverter]::ToUInt16($bytes, $peOff + 6)
+            $optSize = [BitConverter]::ToUInt16($bytes, $peOff + 20)
+            $expDirOff = if ($magic -eq 0x20B) { $peOff + 24 + 112 } else { $peOff + 24 + 96 }
+            $expRva = [BitConverter]::ToUInt32($bytes, $expDirOff)
+            $secOff = $peOff + 24 + $optSize
+            $sections = for ($i = 0; $i -lt $numSec; $i++) {
+              $s = $secOff + $i * 40
+              [PSCustomObject]@{
+                VA = [BitConverter]::ToUInt32($bytes, $s + 12)
+                VSize = [BitConverter]::ToUInt32($bytes, $s + 8)
+                Raw = [BitConverter]::ToUInt32($bytes, $s + 20)
+                RSize = [BitConverter]::ToUInt32($bytes, $s + 16)
+              }
+            }
+            $rvaToOff = {
+              param([uint32]$rva)
+              foreach ($sec in $sections) {
+                if ($rva -ge $sec.VA -and $rva -lt ($sec.VA + [Math]::Max($sec.VSize, $sec.RSize))) {
+                  return [int]($rva - $sec.VA + $sec.Raw)
+                }
+              }
+              return -1
+            }
+
+            $eo = & $rvaToOff $expRva
+            if ($eo -lt 0) {
+              throw "invalid export directory RVA in $dllName.dll"
+            }
+            $numNames = [BitConverter]::ToUInt32($bytes, $eo + 24)
+            $namesRva = [BitConverter]::ToUInt32($bytes, $eo + 32)
+            $namesOff = & $rvaToOff $namesRva
+            if ($namesOff -lt 0) {
+              throw "invalid export name table RVA in $dllName.dll"
+            }
+
+            $exports = [System.Collections.Generic.List[string]]::new()
+            for ($i = 0; $i -lt $numNames; $i++) {
+              $nrva = [BitConverter]::ToUInt32($bytes, $namesOff + $i * 4)
+              $no = & $rvaToOff $nrva
+              if ($no -lt 0) {
+                continue
+              }
+              $end = $no
+              while ($bytes[$end] -ne 0) { $end++ }
+              $sym = [System.Text.Encoding]::ASCII.GetString($bytes, $no, $end - $no)
+              if ($sym) {
+                $exports.Add($sym)
+              }
+            }
+
+            if ($exports.Count -eq 0) {
+              throw "no exports parsed from $dllName.dll"
+            }
+            Write-Host "Parsed $($exports.Count) exports from $dllName.dll"
+
+            $defPath = Join-Path $sdk "lib\$dllName.def"
+            $libPath = Join-Path $sdk "lib\$dllName.lib"
+            $defLines = @("LIBRARY $dllName.dll", 'EXPORTS') + ($exports | ForEach-Object { "  $_" })
+            Set-Content -LiteralPath $defPath -Value $defLines -Encoding ascii
+
+            & lib.exe /nologo "/def:$defPath" /machine:X64 "/out:$libPath"
+            if ($LASTEXITCODE -ne 0) {
+              throw "lib.exe failed for $dllName.lib with exit code $LASTEXITCODE"
+            }
+          }
+
+          foreach ($rel in @(
+            'include\EGL\egl.h',
+            'include\GLES3\gl31.h',
+            'lib\libEGL.lib',
+            'lib\libGLESv2.lib',
+            'bin\libEGL.dll',
+            'bin\libGLESv2.dll'
+          )) {
+            $req = Join-Path $sdk $rel
+            if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
+              throw "missing ANGLE file: $req"
+            }
+          }
+
+          "BRIGHTON_GRAPHICS=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Prepare zlib SDK
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $srcRoot = Join-Path $env:RUNNER_TEMP 'zlib-src'
+          $buildDir = Join-Path $env:RUNNER_TEMP 'zlib-build'
+          $zlibSdk = Join-Path $env:RUNNER_TEMP 'zlib-sdk'
+          $tarball = Join-Path $env:RUNNER_TEMP 'zlib.tar.gz'
+          $url = "https://github.com/madler/zlib/releases/download/v$($env:ZLIB_VERSION)/zlib-$($env:ZLIB_VERSION).tar.gz"
+
+          foreach ($dir in @($srcRoot, $buildDir, $zlibSdk)) {
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+          }
+          New-Item -ItemType Directory -Force -Path $srcRoot | Out-Null
+
+          curl.exe -fsSL --retry 5 --retry-delay 5 --retry-all-errors $url -o $tarball
+          tar.exe -xzf $tarball -C $srcRoot
+
+          $srcDir = Join-Path $srcRoot "zlib-$($env:ZLIB_VERSION)"
+          cmake -S $srcDir -B $buildDir -G "NMake Makefiles" `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_INSTALL_PREFIX=$zlibSdk" `
+            -DZLIB_BUILD_EXAMPLES=OFF
+          cmake --build $buildDir --target install
+
+          $staticLib = Join-Path $zlibSdk 'lib\zlibstatic.lib'
+          if (-not (Test-Path -LiteralPath $staticLib -PathType Leaf)) {
+            throw "missing static zlib library: $staticLib"
+          }
+          Copy-Item -LiteralPath $staticLib -Destination (Join-Path $zlibSdk 'lib\z.lib') -Force
+
+          $binDir = Join-Path $zlibSdk 'bin'
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Get-ChildItem -LiteralPath $binDir -Filter 'zlib*.dll' -ErrorAction SilentlyContinue |
+            Remove-Item -Force
+
+          foreach ($rel in @('include\zlib.h', 'lib\z.lib')) {
+            $req = Join-Path $zlibSdk $rel
+            if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
+              throw "missing zlib file: $req"
+            }
+          }
+
+          "BRIGHTON_ZLIB=$zlibSdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build and package Windows ZIP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $swiftc = (Get-Command swiftc.exe).Source
+          $swiftClang = Join-Path (Split-Path -Parent $swiftc) 'clang.exe'
+          $clang = if (Test-Path -LiteralPath $swiftClang -PathType Leaf) {
+            $swiftClang
+          } else {
+            (Get-Command clang.exe).Source
+          }
+
+          $dist = (New-Item -ItemType Directory -Force 'build/dist').FullName
+          $stage = (New-Item -ItemType Directory -Path (Join-Path $dist ("windows." + [guid]::NewGuid()))).FullName
+          $name = "Brighton-$($env:RELEASE_TAG)-windows-x64"
+          $runtime = Join-Path $stage 'runtime'
+
+          python -B -m windows --output $runtime `
+            --cc $clang `
+            --swift $swiftc `
+            --graphics $env:BRIGHTON_GRAPHICS `
+            --zlib $env:BRIGHTON_ZLIB
+
+          $savedPath = $env:PATH
+          $flutterDirs = @(
+            (Join-Path $env:FLUTTER_ROOT 'bin'),
+            'C:\Program Files\Git\cmd',
+            'C:\Program Files\Git\bin',
+            'C:\Program Files\CMake\bin',
+            'C:\Program Files (x86)\Microsoft Visual Studio\Installer',
+            'C:\Windows\System32',
+            'C:\Windows',
+            'C:\Windows\System32\Wbem',
+            'C:\Windows\System32\WindowsPowerShell\v1.0',
+            'C:\Program Files\PowerShell\7'
+          ) | Where-Object { Test-Path -LiteralPath $_ }
+
+          Push-Location app/flutter
+          try {
+            $env:PATH = $flutterDirs -join ';'
+            Write-Host "Flutter PATH length: $($env:PATH.Length)"
+            where.exe git
+            git --version
+            flutter pub get
+            flutter build windows --release
+          } finally {
+            $env:PATH = $savedPath
+            Pop-Location
+          }
+
+          $bundle = Join-Path $stage $name
+          Copy-Item -LiteralPath 'app/flutter/build/windows/x64/runner/Release' -Destination $bundle -Recurse
+          Move-Item -LiteralPath $runtime -Destination (Join-Path $bundle 'runtime')
+
+          foreach ($rel in @(
+            'brighton.exe',
+            'flutter_windows.dll',
+            'runtime/brighton-desktop.exe',
+            'runtime/BrightonIOSPrep.exe',
+            'runtime/BrightonDiskTool.exe'
+          )) {
+            $req = Join-Path $bundle $rel
+            if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
+              throw "missing bundle file: $rel"
+            }
+          }
+
+          $zip = Join-Path $stage "$name.zip"
+          Compress-Archive -LiteralPath $bundle -DestinationPath $zip
+          tar.exe -tf $zip
+          Move-Item -LiteralPath $zip -Destination (Join-Path $dist "$name.zip") -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: brighton-windows-x64
+          path: build/dist/Brighton-*-windows-x64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux (x64)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set release tag
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "RELEASE_TAG=${{ github.ref_name }}" >> "$GITHUB_ENV"
+          else
+            echo "RELEASE_TAG=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            patchelf \
+            clang \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libgtk-3-dev \
+            liblzma-dev \
+            libssl-dev \
+            zlib1g-dev \
+            libegl-dev \
+            libgles-dev \
+            libcurl4-openssl-dev \
+            libxml2 \
+            libpython3-dev \
+            libncurses6 \
+            lld
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Setup Swift
+        run: |
+          set -euo pipefail
+          swift_dir="$RUNNER_TEMP/swift"
+          tarball="$RUNNER_TEMP/swift-ubuntu24.04.tar.gz"
+          url="https://download.swift.org/${SWIFT_VERSION}/ubuntu2404/swift-${SWIFT_BUILD}/swift-${SWIFT_BUILD}-ubuntu24.04.tar.gz"
+
+          rm -rf "$swift_dir"
+          mkdir -p "$swift_dir"
+
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$url" -o "$tarball"
+          tar -xzf "$tarball" --strip-components=1 -C "$swift_dir"
+          rm -f "$tarball"
+
+          test -x "$swift_dir/usr/bin/swiftc"
+          test -x "$swift_dir/usr/bin/clang"
+          # Keep Swift's bin out of PATH so Flutter CMake uses the system clang++/libstdc++.
+          echo "SWIFT_BIN=$swift_dir/usr/bin" >> "$GITHUB_ENV"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Build and package Linux tar.gz
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64) arch=arm64 ;;
+            x86_64) arch=x64 ;;
+            *) echo 'unsupported linux architecture' >&2; exit 1 ;;
+          esac
+
+          mkdir -p build/dist
+          stage=$(mktemp -d "$PWD/build/dist/linux.XXXXXX")
+          name="Brighton-${RELEASE_TAG}-linux-${arch}"
+
+          "$SWIFT_BIN/swiftc" --version
+          "$SWIFT_BIN/clang" --version
+
+          python3 -B -m linux --output "$stage/runtime" \
+            --cc "$SWIFT_BIN/clang" \
+            --swift "$SWIFT_BIN/swiftc"
+
+          (
+            cd app/flutter
+            flutter pub get
+            flutter build linux --release
+          )
+
+          cp -a "app/flutter/build/linux/$arch/release/bundle" "$stage/$name"
+          mv "$stage/runtime" "$stage/$name/runtime"
+
+          for bin in \
+            brighton \
+            runtime/brighton-desktop \
+            runtime/BrightonIOSPrep \
+            runtime/BrightonDiskTool; do
+            test -x "$stage/$name/$bin" || { echo "missing executable: $bin" >&2; exit 1; }
+          done
+
+          tar -czf "$stage/$name.tar.gz" -C "$stage" "$name"
+          tar -tzf "$stage/$name.tar.gz" >/dev/null
+          mv "$stage/$name.tar.gz" "build/dist/$name.tar.gz"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: brighton-linux-x64
+          path: build/dist/Brighton-*-linux-x64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs:
+      - build-macos
+      - build-windows
+      - build-linux
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum Brighton-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Detect prerelease
+        id: meta
+        run: |
+          if [[ "${{ github.ref_name }}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
