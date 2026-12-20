@@ -944,6 +944,7 @@ final class DBTEngine {
     /// the kinds the interpreter ran most, as `calls<TAB>kind` lines, decoded from the hottest addresses: all of them
     /// would take too long on the emulation thread. `rest` says how many calls the lines leave out
     func interpretedTable(addresses: Int = 3000, lines: Int = 40) -> [String] {
+        guard !statistics.interpretedAt.isEmpty else { return [] }
         let hottest = statistics.interpretedAt.sorted { $0.value > $1.value }.prefix(addresses)
         let kinds = interpretedKinds(Dictionary(uniqueKeysWithValues: hottest.map { ($0.key, $0.value) }))
         let total = statistics.interpretedAt.values.reduce(0, +)

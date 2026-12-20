@@ -8,6 +8,7 @@ use crate::Tlb;
 use std::collections::HashMap;
 
 extern "C" {
+    fn munmap(addr: *mut u8, len: usize) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
 }
 
@@ -36,7 +37,6 @@ struct Machine {
     pages: Vec<u32>,
     hosts: Vec<*mut u8>,
     it_state: u32,
-    /// pages left out of the tlb until the refill helper puts them in
 }
 
 impl Machine {
@@ -296,11 +296,18 @@ struct Jit {
     snippet: Option<(u32, u32, u32)>,
 }
 
+impl Drop for Jit {
+    fn drop(&mut self) {
+        assert_eq!(unsafe { munmap(self.region, Self::CAPACITY) }, 0);
+    }
+}
+
 impl Jit {
+    const CAPACITY: usize = 16 << 20;
+
     fn new() -> Jit { Self::with_abi(false) }
     fn with_abi(win64: bool) -> Jit {
-        let size = 16 << 20;
-        let region = unsafe { mmap(core::ptr::null_mut(), size, 7, 0x22, -1, 0) };
+        let region = unsafe { mmap(core::ptr::null_mut(), Self::CAPACITY, 7, 0x22, -1, 0) };
         assert!(!region.is_null() && region as isize != -1);
         let mut runtime = X64Runtime::default();
         let length = unsafe { emit_runtime(region, 65536, TLB_ENTRIES, TABLE_ENTRIES as u32, &mut runtime, win64) };
@@ -314,7 +321,10 @@ impl Jit {
     fn code(&mut self, m: &mut Machine, pc: u32, thumb: bool, stops: &[u32]) -> Option<*const u8> {
         let key = Self::key(pc, thumb);
         let index = Self::index(key);
-        if self.table[index * 4] == key { return Some(self.table[index * 4 + 1] as *const u8); }
+        let row = index * 4;
+        for slot in [row, row + 2] {
+            if self.table[slot] == key { return Some(self.table[slot + 1] as *const u8); }
+        }
         let mut words = vec![0u32; 8192];
         let mut relocations = vec![crate::compiler::Relocation { kind: 0, index: 0, target: 0 }; 256];
         let mut links = vec![0u32; 32];
@@ -338,6 +348,7 @@ impl Jit {
         if compiled == 0 { return None; }
         let length = output.word_count as usize * 4;
         let start = self.cursor;
+        assert!(start + length <= Self::CAPACITY);
         let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, length) };
         let code = unsafe { core::slice::from_raw_parts_mut(self.region.add(start), length) };
         code.copy_from_slice(bytes);
@@ -356,8 +367,9 @@ impl Jit {
         self.blocks += 1;
         self.instructions += output.instructions as usize;
         let pointer = unsafe { self.region.add(start) };
-        self.table[index * 4] = key;
-        self.table[index * 4 + 1] = pointer as u64;
+        self.table.copy_within(row..row + 2, row + 2);
+        self.table[row] = key;
+        self.table[row + 1] = pointer as u64;
         Some(pointer)
     }
 

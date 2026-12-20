@@ -156,6 +156,8 @@ fn simd_immediate(op: u32, cmode: u32, imm8: u32) -> Option<u64> {
 
 /// the advanced simd and vfp transfers of an arm word (condition 15 for the simd ones, any for the vfp ones)
 fn decode_vector(word: u32) -> Option<Instruction> {
+    // arm64 uses the swift vector translator for fpscr modes and undefined encodings
+    if !cfg!(any(target_arch = "x86_64", test)) { return None; }
     if neon_extra(word) { return Some(Instruction::NeonExtra { word }); }
     if word >> 28 != 15 && word & 0x0f00_0e10 == 0x0e00_0a00 { return Some(Instruction::VfpExtra { word }); }
     let vd = (word >> 12) & 15 | (word >> 18) & 16;
@@ -272,8 +274,8 @@ pub fn decode_arm(word: u32, pc: u32) -> Option<(Instruction, u32)> {
             let offset = ((word << 8) as i32 >> 6) as u32 | (word >> 23) & 2;
             return Some((Instruction::BranchToThumb { target: pc.wrapping_add(8).wrapping_add(offset) }, 14));
         }
-        // pld, pldw and pli, with an immediate or a register: hints that touch nothing
-        if word & 0xfc30_f000 == 0xf410_f000 && (word & (1 << 25) == 0 || word & 0x10 == 0) {
+        // only immediate pld is a hint in ARMDecoder
+        if word & 0xff30_f000 == 0xf510_f000 {
             return Some((Instruction::Nop, 14));
         }
         // dsb, dmb and isb order nothing for one cpu, clrex closes the monitor

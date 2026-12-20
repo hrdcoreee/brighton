@@ -259,7 +259,7 @@ unsafe fn run(context: *mut u8, expected_next: u32) -> Option<u32> {
                 set(registers as *mut u8, SAVED + mode as usize * 4, (old & !mask) | (value & mask));
                 set(registers as *mut u8, SAVED_PRESENT, present | 1 << mode);
             }
-            Instruction::Coprocessor { load, cp, opc1, crn, crm, opc2, rt } if cp == 10 && (opc1 == 0 && crm == 0 && opc2 & 3 == 0 && rt != 15 || opc1 == 7 && crn == 1 && load) => {
+            Instruction::Coprocessor { load, cp, opc1, crn, crm, opc2, rt } if cfg!(target_arch = "x86_64") && cp == 10 && (opc1 == 0 && crm == 0 && opc2 & 3 == 0 && rt != 15 || opc1 == 7 && crn == 1 && load) => {
                 // vmov between a core register and an s register, vmrs of fpscr (to the flags with rt 15)
                 if ptr::read((registers as *const u8).add(324) as *const u32) & 0x4000_0000 == 0 { return None; }
                 if opc1 == 7 {
@@ -296,6 +296,8 @@ unsafe fn run(context: *mut u8, expected_next: u32) -> Option<u32> {
                     }
                 } else if !load && cp == 15 && opc1 == 0 && crn == 7 && matches!(crm, 1 | 5 | 6 | 10 | 11 | 13 | 14) {
                 } else if !load && cp == 15 && opc1 == 0 && crn == 8 && matches!(opc2, 1 | 3) {
+                    // other c8 writes must stay in the cp15 register file for readback
+                    if !matches!(crm, 5..=7) { return None; }
                     // tlbimva and tlbimvaa (any of the c8 forms): the page under every asid with entries, as
                     // `ARMv7CPU.invalidateTLB(page:)` does; the engine forgets its cached page when it sees `invalidated`
                     if control & 31 == 16 || !invalidate_page(&mut *tlb, *registers.add(rt as usize) & 0xffff_f000) { return None; }
