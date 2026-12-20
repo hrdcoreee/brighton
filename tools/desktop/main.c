@@ -284,14 +284,16 @@ static int frame_changed(struct screen *screen, const struct wire_frame *frame) 
     return memcmp(screen->previous, frame->pixels, length) != 0;
 }
 
-static int frame_commit(struct screen *screen, const struct wire_frame *frame) {
+static void frame_commit(struct screen *screen, const struct wire_frame *frame) {
     size_t length = (size_t)frame->width * frame->height * 4;
-    memcpy(screen->previous, frame->pixels, length);
+    /* capture owns both equal-sized buffers and the wire has consumed this one */
+    uint8_t *next = screen->previous;
+    screen->previous = screen->pixels;
+    screen->pixels = next;
     screen->previous_length = length;
     screen->previous_width = frame->width;
     screen->previous_height = frame->height;
     screen->emitted = 1;
-    return 0;
 }
 
 static int put(uint16_t value, FILE *wire) {

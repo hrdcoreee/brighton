@@ -11,7 +11,7 @@ import Foundation
 /// interpreter does (`Registers.storage`) and the ios NZCV in the
 /// host's NZCV, so the two hand over with no copying beyond the flags.
 /// Blocks end by jumping to a dispatcher, itself machine code, that finds
-/// the next block through the CPU's instruction TLB and a direct-mapped
+/// the next block through the instruction TLB and a two-way associative
 /// table, without returning to Swift; it returns only when the next block
 /// isn't translated yet, a device is due (`nextDeviceEventAt`), or
 /// something needs the interpreter
@@ -80,11 +80,12 @@ final class DBTEngine {
     }
 
     let context: UnsafeMutableRawPointer
-    /// Direct-mapped block table, `tableEntries` 16-byte entries: the
+    /// two 16-byte entries per set, each holding the
     /// virtual address with the Thumb bit (word 0), the physical page
     /// with bit 0 set (word 1), and the code's address (bytes 8...15)
     let table: UnsafeMutableRawPointer
-    static let tableEntries = 1 << 18
+    private static let tableSets = 1 << 17
+    private static let tableBytes = tableSets * 32
 
 
     private var entryStub: UnsafeRawPointer!
@@ -104,6 +105,7 @@ final class DBTEngine {
     /// read, write and execute, one per host register that holds the address (0 to 7), at `kind * 8 + register`. Empty
     /// without the refill. A thunk saves every register and the flags, calls rust, and returns to the instruction after
     /// its call when the entry could be used, to the one after that when it could not
+    private var userBanks: Bool?
     private let tlbState: UnsafeMutablePointer<brighton_tlb>
     private(set) var refillThunks: [Int] = []
     static let refillRegisters = 8
@@ -119,6 +121,7 @@ final class DBTEngine {
     static var rustInterpreter = ProcessInfo.processInfo.environment["BRIGHTON_SWIFT_INTERPRETER"] == nil
     private static let queueLimit = 256
     private var translationQueue: TranslationQueue?
+    private let compiler = RustBlockTranslator(collectSuccessors: DBTEngine.asyncTranslation)
     private var settings: TranslationSettings!
     /// keys asked of the thread and not yet back
     private var pending = Set<UInt64>()
@@ -238,19 +241,23 @@ final class DBTEngine {
         tlbState.pointee.code_pages = UnsafePointer(codePageBitmap)
         pageEpoch = .allocate(capacity: ramPages)
         pageEpoch.initialize(repeating: 0, count: ramPages)
-        table = .allocate(byteCount: Self.tableEntries * 16, alignment: 16)
-        table.initializeMemory(as: UInt8.self, repeating: 0, count: Self.tableEntries * 16)
+        table = .allocate(byteCount: Self.tableBytes, alignment: 32)
+        table.initializeMemory(as: UInt8.self, repeating: 0, count: Self.tableBytes)
         emitRuntime()
         chunkBytes = ((cacheLimit - runtimeEnd) / chunkKeys.count) & ~15
         highWater = runtimeEnd
         rebuildSettings()
         if Self.asyncTranslation {
+            // demand and speculation can emit into their scratch buffers at the same time
+            let worker = RustBlockTranslator()
             translationQueue = TranslationQueue { request in
                 request.page.withUnsafeBytes {
-                    Self.makeBlock(virtual: request.virtual, thumb: request.thumb, page: $0.baseAddress!, settings: request.settings)
+                    Self.makeBlock(virtual: request.virtual, thumb: request.thumb, page: $0.baseAddress!, settings: request.settings, compiler: worker)
                 }
             }
         }
+        context.storeBytes(of: UInt64(UInt(bitPattern: cpu.registers.storage)), toByteOffset: Context.registers, as: UInt64.self)
+        context.storeBytes(of: UInt64(UInt(bitPattern: table)), toByteOffset: Context.table, as: UInt64.self)
         context.storeBytes(of: UInt64(UInt(bitPattern: tlbState)), toByteOffset: Context.tlb, as: UInt64.self)
         context.storeBytes(of: UInt64(UInt(bitPattern: unsafeBitCast(brighton_tlb_refill as @convention(c) (UnsafeMutablePointer<brighton_tlb>?, UInt32, UInt32) -> UInt32,
                                                                       to: UnsafeRawPointer.self))), toByteOffset: Context.refillHelper, as: UInt64.self)
@@ -331,8 +338,6 @@ final class DBTEngine {
             }
             a.str(w: 0, H.registers, offset: 15 * 4)
             a.str(w: 1, H.context, offset: C.thumb)
-            a.str(w: 31, H.context, offset: C.exitITState)
-            a.str(w: 31, H.context, offset: C.exitDeopt)
             // an instruction TLB miss is refilled in rust and the lookup tried again
             let retry = a.newLabel(), miss = refill ? a.newLabel() : exitTLB
             a.bind(retry)
@@ -353,14 +358,18 @@ final class DBTEngine {
             a.orr(w: 11, 11, imm: 1, scratch: 15)
             a.orr(w: 12, 0, 1)
             a.eor(w: 13, 12, 12, .lsr, 15)
-            a.and(w: 13, 13, imm: UInt32(Self.tableEntries - 1), scratch: 15)
+            a.and(w: 13, 13, imm: UInt32(Self.tableSets - 1), scratch: 15)
             a.ldr(x: 10, H.context, offset: C.table)
-            a.add(x: 10, 10, 13, lsl: 4)
-            a.ldr(x: 14, 10, offset: 0)
+            a.add(x: 10, 10, 13, lsl: 5)
+            let hit = a.newLabel()
+            a.ldp(x: 13, 14, 10, offset: 0)
             a.orr(x: 12, 12, 11, lsl: 32)
-            a.eor(x: 14, 14, 12)
-            a.cbnz(x: 14, exitTable)
-            a.ldr(x: 14, 10, offset: 8)
+            a.eor(x: 13, 13, 12)
+            a.cbz(x: 13, hit)
+            a.ldp(x: 13, 14, 10, offset: 16)
+            a.eor(x: 13, 13, 12)
+            a.cbnz(x: 13, exitTable)
+            a.bind(hit)
             if linking {
                 a.str(x: 14, H.context, offset: C.linkTarget)
                 a.str(x: 12, H.context, offset: C.linkKey)
@@ -499,18 +508,26 @@ final class DBTEngine {
 
     @inline(__always)
     private static func tableIndex(_ virtualKey: UInt32) -> Int {
-        Int((virtualKey ^ (virtualKey >> 15)) & UInt32(tableEntries - 1))
+        Int((virtualKey ^ (virtualKey >> 15)) & UInt32(tableSets - 1))
     }
 
     private func install(_ key: UInt64, code: UnsafeRawPointer) {
-        let entry = table + Self.tableIndex(UInt32(truncatingIfNeeded: key)) * 16
+        let entry = table + Self.tableIndex(UInt32(truncatingIfNeeded: key)) * 32
+        // retain the previous mapping when two hot targets share an index
+        if entry.load(as: UInt64.self) != 0 {
+            (entry + 16).copyMemory(from: entry, byteCount: 16)
+        }
         entry.storeBytes(of: key, as: UInt64.self)
         entry.storeBytes(of: UInt64(UInt(bitPattern: code)), toByteOffset: 8, as: UInt64.self)
     }
 
     private func uninstall(_ key: UInt64) {
-        let entry = table + Self.tableIndex(UInt32(truncatingIfNeeded: key)) * 16
-        if entry.load(as: UInt64.self) == key { entry.storeBytes(of: 0, as: UInt64.self) }
+        let entry = table + Self.tableIndex(UInt32(truncatingIfNeeded: key)) * 32
+        if entry.load(as: UInt64.self) == key {
+            entry.storeBytes(of: 0, as: UInt64.self)
+        } else if entry.load(fromByteOffset: 16, as: UInt64.self) == key {
+            entry.storeBytes(of: 0, toByteOffset: 16, as: UInt64.self)
+        }
     }
 
 
@@ -524,8 +541,28 @@ final class DBTEngine {
         case deopted
     }
 
-    /// Runs translated code from the CPU's current pc, if any is (or can
-    /// be) translated there
+    // the TLB arrays outlive the engine, only a privilege switch changes their offsets
+    private func selectBanks(user: Bool) {
+        let C = Context.self
+        let bank = ARMv7CPU.tlbEntries
+        let privilege = user ? 1 : 0
+        func tags(_ kind: Int) -> UInt64 { UInt64(UInt(bitPattern: cpu.tlbTags + (kind + privilege) * bank)) }
+        func hosts(_ kind: Int) -> UInt64 { UInt64(UInt(bitPattern: UnsafeRawPointer(cpu.tlbHosts + (kind + privilege) * bank))) }
+        context.storeBytes(of: tags(0), toByteOffset: C.readTags, as: UInt64.self)
+        context.storeBytes(of: hosts(0), toByteOffset: C.readHosts, as: UInt64.self)
+        context.storeBytes(of: tags(2), toByteOffset: C.writeTags, as: UInt64.self)
+        context.storeBytes(of: hosts(2), toByteOffset: C.writeHosts, as: UInt64.self)
+        context.storeBytes(of: tags(4), toByteOffset: C.executeTags, as: UInt64.self)
+        context.storeBytes(of: UInt64(UInt(bitPattern: cpu.tlbPages + (4 + privilege) * bank)), toByteOffset: C.executePages, as: UInt64.self)
+        userBanks = user
+        guard !refillThunks.isEmpty else { return }
+        let state = tlbState
+        state.pointee.privileged = user ? 0 : 1
+        state.pointee.tags = (cpu.tlbTags + privilege * bank, cpu.tlbTags + (2 + privilege) * bank, cpu.tlbTags + (4 + privilege) * bank)
+        state.pointee.pages = (cpu.tlbPages + privilege * bank, cpu.tlbPages + (2 + privilege) * bank, cpu.tlbPages + (4 + privilege) * bank)
+        state.pointee.hosts = (cpu.tlbHosts + privilege * bank, cpu.tlbHosts + (2 + privilege) * bank, cpu.tlbHosts + (4 + privilege) * bank)
+    }
+
     func run(budget: UInt64) -> RunResult {
         if let queue = translationQueue, queue.hasResults { collectFinished() }
         let pc = cpu.registers.pc
@@ -537,43 +574,29 @@ final class DBTEngine {
         }
 
         let user = cpu.cpsr.rawValue & ARMv7CPU.modeBitsMask == ARMv7CPU.userModeBits
-        let bank = ARMv7CPU.tlbEntries
-        let privilege = user ? 1 : 0
-        let asid = cpu.cp15.contextID & 0xFF
+        if userBanks != user { selectBanks(user: user) }
+        let mix = ((cpu.cp15.contextID & 0xFF) &* 0x9E37_79B1) >> 20
         let deviceLimit = cpu.nextDeviceEventAt == .max ? UInt64.max : cpu.nextDeviceEventAt &- cpu.idleInstructionsSkipped
         let limit = min(deviceLimit, cpu.retiredInstructionCount &+ budget)
         let C = Context.self
-        context.storeBytes(of: UInt64(UInt(bitPattern: cpu.registers.storage)), toByteOffset: C.registers, as: UInt64.self)
         context.storeBytes(of: cpu.cpsr.rawValue & 0xF000_0000, toByteOffset: C.nzcv, as: UInt32.self)
         context.storeBytes(of: thumb ? 1 : 0, toByteOffset: C.thumb, as: UInt32.self)
         context.storeBytes(of: cpu.retiredInstructionCount, toByteOffset: C.retired, as: UInt64.self)
         context.storeBytes(of: limit, toByteOffset: C.limit, as: UInt64.self)
-        func tags(_ kind: Int) -> UInt64 { UInt64(UInt(bitPattern: cpu.tlbTags + (kind + privilege) * bank)) }
-        func hosts(_ kind: Int) -> UInt64 { UInt64(UInt(bitPattern: UnsafeRawPointer(cpu.tlbHosts + (kind + privilege) * bank))) }
-        context.storeBytes(of: tags(0), toByteOffset: C.readTags, as: UInt64.self)
-        context.storeBytes(of: hosts(0), toByteOffset: C.readHosts, as: UInt64.self)
-        context.storeBytes(of: tags(2), toByteOffset: C.writeTags, as: UInt64.self)
-        context.storeBytes(of: hosts(2), toByteOffset: C.writeHosts, as: UInt64.self)
-        context.storeBytes(of: tags(4), toByteOffset: C.executeTags, as: UInt64.self)
-        context.storeBytes(of: UInt64(UInt(bitPattern: cpu.tlbPages + (4 + privilege) * bank)), toByteOffset: C.executePages, as: UInt64.self)
-        context.storeBytes(of: (asid &* 0x9E37_79B1) >> 20, toByteOffset: C.asidMix, as: UInt32.self)
+        context.storeBytes(of: mix, toByteOffset: C.asidMix, as: UInt32.self)
         context.storeBytes(of: cpu.tlbTagContext, toByteOffset: C.asidTag, as: UInt32.self)
         cpu.markASIDUsed()
-        context.storeBytes(of: UInt64(UInt(bitPattern: table)), toByteOffset: C.table, as: UInt64.self)
         if !refillThunks.isEmpty {
             let state = tlbState
             state.pointee.ttbr0 = cpu.cp15.ttbr0
             state.pointee.ttbr1 = cpu.cp15.ttbr1
             state.pointee.ttbcr = cpu.cp15.ttbcr
             state.pointee.dacr = cpu.cp15.dacr
-            state.pointee.asid_mix = (asid &* 0x9E37_79B1) >> 20
+            state.pointee.asid_mix = mix
             state.pointee.asid_tag = cpu.tlbTagContext
-            state.pointee.privileged = user ? 0 : 1
-            state.pointee.tags = (cpu.tlbTags + privilege * bank, cpu.tlbTags + (2 + privilege) * bank, cpu.tlbTags + (4 + privilege) * bank)
-            state.pointee.pages = (cpu.tlbPages + privilege * bank, cpu.tlbPages + (2 + privilege) * bank, cpu.tlbPages + (4 + privilege) * bank)
-            state.pointee.hosts = (cpu.tlbHosts + privilege * bank, cpu.tlbHosts + (2 + privilege) * bank, cpu.tlbHosts + (4 + privilege) * bank)
         }
         syncIn()
+        // a nonzero IT state or deopt always leaves native code before the next dispatch
         context.storeBytes(of: 0, toByteOffset: C.exitITState, as: UInt32.self)
         context.storeBytes(of: 0, toByteOffset: C.exitDeopt, as: UInt32.self)
         context.storeBytes(of: 0, toByteOffset: C.exitReason, as: UInt32.self)
@@ -694,9 +717,8 @@ final class DBTEngine {
 
     private func interpretInPlaceUntimed(expectedNext: UInt32) -> UInt32 {
         let C = Context.self
-        // a measured run enters here through the swift helper, so it takes what the rust interpreter takes first, as
-        // the unmeasured run does without this entry. a profiled run stays on the swift interpreter, it tallies by kind
-        if Self.rustInterpreter && !Self.profileInterpreted {
+        // untimed calls already tried rust before entering the swift fallback
+        if Self.timeInterpreted && Self.rustInterpreter && !Self.profileInterpreted {
             let result = brighton_interpret_try(context, expectedNext)
             if result != 2 { return result }
         }
@@ -915,9 +937,12 @@ final class DBTEngine {
         guard let physical = try? cpu.translatedAddress(pc, access: .execute) else { return nil }
         let page = physical & 0xFFFF_F000
         let key = Self.key(virtual: pc, thumb: thumb, page: page)
-        let entry = table + Self.tableIndex(UInt32(truncatingIfNeeded: key)) * 16
+        let entry = table + Self.tableIndex(UInt32(truncatingIfNeeded: key)) * 32
         if entry.load(as: UInt64.self) == key {
             return UnsafeRawPointer(bitPattern: UInt(entry.load(fromByteOffset: 8, as: UInt64.self)))
+        }
+        if entry.load(fromByteOffset: 16, as: UInt64.self) == key {
+            return UnsafeRawPointer(bitPattern: UInt(entry.load(fromByteOffset: 24, as: UInt64.self)))
         }
         if let known = translations[key] {
             if let known { install(key, code: known) }
@@ -958,9 +983,9 @@ final class DBTEngine {
     /// the block at `virtual` with no place in the code region yet, from the instructions of `page`, nil when nothing there
     /// can be translated. Reads nothing of the engine, so it runs on any thread
     static func makeBlock(virtual: UInt32, thumb: Bool, page: UnsafeRawPointer, settings: TranslationSettings,
-                          counter: UnsafeMutablePointer<UInt64>? = nil) -> TranslatedBlock? {
+                          compiler: RustBlockTranslator = RustBlockTranslator(), counter: UnsafeMutablePointer<UInt64>? = nil) -> TranslatedBlock? {
         if Self.rustBlockTranslation, counter == nil,
-           let block = RustBlockTranslator.translate(virtual: virtual, thumb: thumb, page: page, settings: settings) { return block }
+           let block = compiler.translate(virtual: virtual, thumb: thumb, page: page, settings: settings) { return block }
         var emitter = BlockEmitter(dispatchWord: settings.dispatchWord, dispatchLinkWord: settings.dispatchLinkWord, exitWord: settings.exitWord,
                                    interpretWord: settings.interpretWord, thumb: thumb, page: virtual & 0xFFFF_F000, counter: counter, refillThunks: settings.refillThunks)
         emitter.snippets = settings.snippets
@@ -986,8 +1011,9 @@ final class DBTEngine {
         let counter = Self.recordBlocks && blockRecords.count < Self.maxCountedBlocks ? blockCounters + blockRecords.count : nil
         let physicalPage = physical & 0xFFFF_F000
         let key = Self.key(virtual: virtual, thumb: thumb, page: physicalPage)
-        var ready = !Self.recordBlocks ? takePrepared(key: key, page: page) : nil
-        if ready == nil, let queue = translationQueue, !Self.recordBlocks, queue.hasResults {
+        let requested = translationQueue != nil && pending.contains(key)
+        var ready = translationQueue != nil && !Self.recordBlocks ? takePrepared(key: key, page: page) : nil
+        if ready == nil, requested, let queue = translationQueue, !Self.recordBlocks, queue.hasResults {
             let request = TranslationRequest(key: key, virtual: virtual, thumb: thumb, page: Data(bytes: page, count: 0x1000),
                                              epoch: pageEpoch[Int((physicalPage &- ramBase) >> 12)], generation: generation, settings: settings)
             if let done = queue.takeReady(matching: request) {
@@ -1001,7 +1027,7 @@ final class DBTEngine {
             statistics.asyncInstalled += 1
             made = ready.block
         } else {
-            if pending.contains(key), let queue = translationQueue {
+            if requested, let queue = translationQueue {
                 let cancelled = queue.cancelQueued(key: key)
                 if cancelled > 0 {
                     pending.remove(key)
@@ -1009,7 +1035,7 @@ final class DBTEngine {
                 }
             }
             let madeStarted = measuring ? DispatchTime.now().uptimeNanoseconds : 0
-            made = Self.makeBlock(virtual: virtual, thumb: thumb, page: page, settings: settings, counter: counter)
+            made = Self.makeBlock(virtual: virtual, thumb: thumb, page: page, settings: settings, compiler: compiler, counter: counter)
             if measuring, made?.rust == true { statistics.rustTranslateNanoseconds &+= DispatchTime.now().uptimeNanoseconds &- madeStarted }
         }
         guard let block = made else { return nil }
@@ -1039,7 +1065,10 @@ final class DBTEngine {
             }
         }
         let start = cursor / 4
-        write(block.placed(at: start), at: cursor)
+        region.write(at: cursor, length: block.words.count * 4) { base in
+            block.place(at: start, into: UnsafeMutableBufferPointer(
+                start: base.bindMemory(to: UInt32.self, capacity: block.words.count), count: block.words.count))
+        }
         let code = UnsafeRawPointer(region.executable + cursor)
         cursor = (cursor + block.words.count * 4 + 15) & ~15
         highWater = max(highWater, cursor)
@@ -1083,9 +1112,13 @@ final class DBTEngine {
         }
     }
 
-    private func discardIndexed(_ keys: [UInt64]) {
+    @discardableResult
+    private func discardIndexed(_ keys: [UInt64]) -> Int {
+        guard !keys.isEmpty else { return 0 }
+        let before = translations.count
         for key in keys { discard(key) }
         compactPageIndexes(keys)
+        return before - translations.count
     }
 
     private static func preparedIndex(_ key: UInt64) -> Int {
@@ -1126,6 +1159,7 @@ final class DBTEngine {
     }
 
     private func discardPrepared(where matches: (TranslationRequest) -> Bool) {
+        guard translationQueue != nil else { return }
         for slot in prepared.indices {
             if let result = prepared[slot], matches(result.request) {
                 prepared[slot] = nil
@@ -1238,15 +1272,15 @@ final class DBTEngine {
         pageEpoch[index] &+= 1
         discardPrepared { UInt32(truncatingIfNeeded: $0.key >> 32) & 0xFFFF_F000 == page }
         let written = keysByPage.removeValue(forKey: page) ?? []
-        statistics.invalidatedBlocks += Set(written.filter { translations[$0] != nil }).count
-        discardIndexed(written)
+        let invalidated = discardIndexed(written)
+        statistics.invalidatedBlocks += invalidated
         cpu.restoreWriteHosts(forPhysicalPage: page)
         statistics.pagesInvalidated += 1
     }
 
     /// discards every translation for an explicit reset or detailed block profiling
     func flush() {
-        table.initializeMemory(as: UInt8.self, repeating: 0, count: Self.tableEntries * 16)
+        table.initializeMemory(as: UInt8.self, repeating: 0, count: Self.tableBytes)
         translations.removeAll(keepingCapacity: true)
         keysByPage.removeAll(keepingCapacity: true)
         keysByVirtualPage.removeAll(keepingCapacity: true)

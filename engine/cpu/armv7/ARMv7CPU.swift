@@ -950,11 +950,16 @@ final class ARMv7CPU: CPU {
     private func invalidateTLB(page: UInt32) {
         tlbGeneration &+= 1
         let virtualPage = page >> 12
-        for asid in UInt32(0)..<256 where usedASIDs[Int(asid >> 6)] & (1 << UInt64(asid & 63)) != 0 {
-            // `translatedAddress`'s slot for this page under `asid`
-            let index = Int((virtualPage ^ ((asid &* 0x9E37_79B1) >> 20)) & UInt32(Self.tlbEntries - 1))
-            for bank in 0..<6 where tlbTags[bank * Self.tlbEntries + index] & 0xFFFF_F000 == page {
-                tlbTags[bank * Self.tlbEntries + index] = 0
+        for word in 0..<4 {
+            var active = usedASIDs[word]
+            while active != 0 {
+                let asid = UInt32(word * 64 + active.trailingZeroBitCount)
+                active &= active &- 1
+                let index = Int((virtualPage ^ ((asid &* 0x9E37_79B1) >> 20)) & UInt32(Self.tlbEntries - 1))
+                for bank in 0..<6 {
+                    let slot = bank * Self.tlbEntries + index
+                    if tlbTags[slot] & 0xFFFF_F000 == page { tlbTags[slot] = 0 }
+                }
             }
         }
         instructionCache.forgetPage()

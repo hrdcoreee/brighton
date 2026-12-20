@@ -41,7 +41,15 @@ struct TranslatedBlock {
 
     /// the words of the block started at region word `start`
     func placed(at start: Int) -> [UInt32] {
-        var placed = words
+        [UInt32](unsafeUninitializedCapacity: words.count) { buffer, count in
+            place(at: start, into: buffer)
+            count = words.count
+        }
+    }
+
+    func place(at start: Int, into placed: UnsafeMutableBufferPointer<UInt32>) {
+        precondition(placed.count >= words.count)
+        _ = placed.initialize(from: words)
         for relocation in relocations {
             switch relocation {
             case .branch(let index, let target):
@@ -54,6 +62,5 @@ struct TranslatedBlock {
                 placed[index + 1] |= (slot >> 16) << 5
             }
         }
-        return placed
     }
 }
