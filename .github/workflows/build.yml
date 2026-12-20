@@ -89,8 +89,11 @@ jobs:
           distribution: temurin
           java-version: '17'
       - if: matrix.host == 'android'
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358'
+      - if: matrix.host == 'android'
         run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
           export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
           export BRIGHTON_NDK="$ANDROID_HOME/ndk/28.2.13676358"
           export BRIGHTON_SWIFT_SDK=swift-6.4.0-RELEASE_android
