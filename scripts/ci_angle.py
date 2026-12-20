@@ -9,6 +9,7 @@ import urllib.request
 
 revision = "a96fca8d5ee2ca61e8de419e38cd577579281c9e"
 checksums = {
+    "macos-x64": "2f619e06bcdddc1e3e6fdfdf1abd3d7ada67483780d17577b668247ab6eeb266",
     "macos-arm64": "c8d1f7e51ae89a21cf4caafd0405430dce498e97f9080cdf9c1e265cccb0148e",
     "windows-x64": "e0e195e9b8ac3e6dd50418d2284ab0c3803d7587c7473a2fa97cbd373d15e650",
 }
@@ -35,7 +36,7 @@ def prepare(target, sdk):
     if target == "windows-x64":
         (sdk / "bin").mkdir()
     for stem in ("libEGL", "libGLESv2"):
-        if target == "macos-arm64":
+        if target.startswith("macos-"):
             (root / f"{stem}.dylib").rename(lib / f"{stem}.dylib")
             continue
         # the windows archive ships dlls without import libraries

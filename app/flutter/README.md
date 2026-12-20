@@ -5,7 +5,7 @@ desktop console runs ios 6.1.6 (10B500), ios 5.1.1 (9B206) and iphone os 3.1.1
 (7C145) using the native brighton runtime.
 
 see the [console guide](../../docs/hosts/flutter.md) for setup, disk paths and controls.
-see [standalone canary builds](../../docs/hosts/canary.md) for packaging on each host.
+see [standalone builds](../../docs/hosts/canary.md) for packaging on each host.
 
 build the runtime for your host first. see the [linux](../../linux/README.md),
 [macos](../../macos/README.md), and [windows](../../windows/README.md) commands.

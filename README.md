@@ -32,7 +32,7 @@ for controls, disk paths and how to boot an existing prepared disk.
 
 ## build
 
-the [canary build guide](docs/hosts/canary.md) covers dependencies, build
+the [build guide](docs/hosts/canary.md) covers dependencies, build
 commands and packaging for all four hosts. the
 [build and test guide](docs/hosts/build.md) covers the native runtime, host
 tests and android aar.

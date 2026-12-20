@@ -7,7 +7,7 @@ brighton boots the ios kernel, runs armv7 code and models the devices the kernel
 - [build, tests and abi](hosts/build.md)
 - [meow panel, disks and app installs](hosts/desktop.md)
 - [standalone flutter console](hosts/flutter.md)
-- [standalone canary builds](hosts/canary.md)
+- [standalone builds](hosts/canary.md)
 - [guest setup and ios versions](guest/ios.md)
 - [android aar](hosts/android.md)
 - [linux](../linux/README.md), [macos](../macos/README.md) and [windows](../windows/README.md)

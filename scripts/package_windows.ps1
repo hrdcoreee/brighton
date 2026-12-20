@@ -11,7 +11,7 @@ if (-not $env:BRIGHTON_GRAPHICS -or -not $env:BRIGHTON_ZLIB) {
 $dist = (New-Item -ItemType Directory -Force build/dist).FullName
 $stage = (New-Item -ItemType Directory (Join-Path $dist ("windows." + [guid]::NewGuid()))).FullName
 $version = (Select-String '^version: (\S+)' app/flutter/pubspec.yaml).Matches.Groups[1].Value
-$name = "Brighton-v$version"
+$name = "Brighton-v$version-windows-$arch"
 $runtime = Join-Path $stage 'runtime'
 
 py -3 -B -m windows --output $runtime --graphics $env:BRIGHTON_GRAPHICS --zlib $env:BRIGHTON_ZLIB

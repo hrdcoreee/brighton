@@ -1,4 +1,4 @@
-# standalone canary builds
+# standalone builds
 
 run each recipe from the brighton checkout root with flutter 3.35.7. the
 desktop recipes use native toolchains on the target os and architecture.
@@ -7,9 +7,10 @@ the app version comes from `app/flutter/pubspec.yaml`.
 | host | artifact in `build/dist/` |
 | --- | --- |
 | android | `Brighton-v1.0.0-canary.apk` |
-| linux | `Brighton-v1.0.0-canary.tar.gz` |
-| macos | `Brighton-v1.0.0-canary.dmg` |
-| windows | `Brighton-v1.0.0-canary.zip` |
+| linux | `Brighton-v1.0.0-canary-linux-x64.tar.gz` |
+| macos | `Brighton-v1.0.0-canary-macos-arm64.dmg` |
+| macos | `Brighton-v1.0.0-canary-macos-x64.dmg` |
+| windows | `Brighton-v1.0.0-canary-windows-x64.zip` |
 
 keep artifacts for different architectures in separate directories. desktop
 guest preparation needs python 3.11 or later on the destination machine,
@@ -18,9 +19,13 @@ firmware preparation and first launch.
 
 ## github actions
 
-the canary workflow runs on pull requests, pushes to main and manual
-dispatch. github hosts the linux x64, windows x64, macos arm64 and android
-arm64 builds. each job uploads its package to the run.
+the [build workflow](../../.github/workflows/build.yml) runs on pull requests,
+pushes to main, version tags and manual runs. download the package for each
+host from the run. macos builds separately for arm64 and x64.
+
+pushing a version tag matching the app version creates a github release
+with the four desktop packages and `SHA256SUMS.txt`. the debug apk stays
+in actions. tags ending in `-stable` mark stable releases.
 
 ## android
 
@@ -35,7 +40,7 @@ host-native ndk. set `android.aapt2FromMavenOverride` to a compatible aapt2
 in the user gradle properties. use a zipalign that runs on the build host
 and supports `-P 16`.
 
-`bash scripts/canary_android.sh`
+`bash scripts/package_android.sh`
 
 the apk uses gradle's debug signature and requires android 9 or later
 on arm64.
@@ -46,7 +51,7 @@ install the [linux runtime dependencies](../../linux/README.md) and the
 flutter linux build dependencies, including cmake, ninja and gtk 3
 development headers. use a system with egl and opengl es 3.1 for launch.
 
-`bash scripts/canary_linux.sh`
+`bash scripts/package_linux.sh`
 
 extract the archive and run `./brighton` from the extracted directory.
 
@@ -55,7 +60,7 @@ extract the archive and run `./brighton` from the extracted directory.
 install xcode and rust. set `BRIGHTON_GRAPHICS` to an ANGLE sdk for the
 host architecture as described in the [macos runtime guide](../../macos/README.md).
 
-`bash scripts/canary_macos.sh`
+`bash scripts/package_macos.sh`
 
 the dmg contains an ad hoc signed app for local testing. developer id
 distribution requires signing and notarization.
@@ -67,6 +72,6 @@ use native developer powershell 7.4 or newer. install the
 with the desktop development with c++ workload. set `BRIGHTON_GRAPHICS`
 and `BRIGHTON_ZLIB` to the native ANGLE and zlib sdks.
 
-`pwsh -File scripts/canary_windows.ps1`
+`pwsh -File scripts/package_windows.ps1`
 
 extract the entire zip and run `brighton.exe` from the extracted directory.
