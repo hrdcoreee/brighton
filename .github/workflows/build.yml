@@ -93,10 +93,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $env:BRIGHTON_GRAPHICS = "$env:RUNNER_TEMP\angle"
           python scripts/ci_angle.py windows-x64 $env:BRIGHTON_GRAPHICS
-          vcpkg install zlib:x64-windows
-          $env:BRIGHTON_ZLIB = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
-          if (-not (Test-Path "$env:BRIGHTON_ZLIB\lib\z.lib")) {
-            Copy-Item "$env:BRIGHTON_ZLIB\lib\zlib.lib" "$env:BRIGHTON_ZLIB\lib\z.lib"
+          vcpkg install zlib:x64-windows-static-md --x-install-root="$env:RUNNER_TEMP\installed"
+          $env:BRIGHTON_ZLIB = "$env:RUNNER_TEMP\installed\x64-windows-static-md"
+          $libs = @(Get-ChildItem "$env:BRIGHTON_ZLIB\lib" -Filter '*.lib' -File)
+          if ($libs.Count -ne 1) { throw 'expected one static zlib library' }
+          if ($libs[0].Name -ne 'z.lib') {
+            Copy-Item $libs[0].FullName "$env:BRIGHTON_ZLIB\lib\z.lib"
           }
           $env:BRIGHTON_CC = Join-Path (Split-Path (Get-Command swiftc.exe).Source) clang.exe
           ./scripts/package_windows.ps1
