@@ -47,8 +47,11 @@ void main() {
     expect(find.byType(SimpleDialog), findsOneWidget);
     expect(find.text('iOS 5.1.1 · 9B206'), findsOneWidget);
     expect(find.text('iPhone OS 3.1.1 · 7C145'), findsOneWidget);
-    await tester.pageBack();
+    final tall = find.text('iOS 6.1.6 · 4″ · 10B500');
+    await tester.tap(tall);
     await tester.pumpAndSettle();
+    expect(find.byType(SimpleDialog), findsNothing);
+    expect(tall, findsOneWidget);
     expect(find.text('Terminal and SSH'), findsOneWidget);
     expect(
       tester
