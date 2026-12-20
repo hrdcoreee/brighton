@@ -21,8 +21,8 @@ for dir in ios-tools scripts; do
   ln -s "../../Resources/$dir" "$app/Contents/MacOS/runtime/$dir"
 done
 test -f "$app/Contents/MacOS/runtime/scripts/prepare_ios.py"
-lipo -verify_arch "$(uname -m)" "$app/Contents/MacOS/brighton"
-lipo -verify_arch "$(uname -m)" "$app/Contents/MacOS/runtime/brighton-desktop"
+lipo "$app/Contents/MacOS/brighton" -verify_arch "$(uname -m)"
+lipo "$app/Contents/MacOS/runtime/brighton-desktop" -verify_arch "$(uname -m)"
 codesign --force --sign - \
   --entitlements app/flutter/macos/Runner/Release.entitlements "$app"
 codesign --verify --deep --strict "$app"
