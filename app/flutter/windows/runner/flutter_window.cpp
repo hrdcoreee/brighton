@@ -1,6 +1,11 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <shellapi.h>
+#include <string>
+#include <variant>
+
+#include <flutter/standard_method_codec.h>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -27,6 +32,34 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  // the Flutter view covers the client area, so dropped files reach its window: it takes them in a subclass
+  drop_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "dev.brighton.app/drop",
+      &flutter::StandardMethodCodec::GetInstance());
+  window_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "dev.brighton.app/window",
+      &flutter::StandardMethodCodec::GetInstance());
+  window_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    if (call.method_name() == "compact") {
+      double aspect = 0.6;
+      if (const auto* value = std::get_if<double>(call.arguments())) aspect = *value;
+      Compact(aspect);
+      result->Success();
+    } else if (call.method_name() == "restore") {
+      RestoreFromCompact();
+      result->Success();
+    } else {
+      result->NotImplemented();
+    }
+  });
+
+  HWND view = flutter_controller_->view()->GetNativeWindow();
+  SetPropW(view, L"BrightonWindow", this);
+  view_procedure_ = reinterpret_cast<WNDPROC>(
+      SetWindowLongPtrW(view, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&FlutterWindow::ViewProcedure)));
+  DragAcceptFiles(view, TRUE);
+  DragAcceptFiles(GetHandle(), TRUE);
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -39,8 +72,75 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+LRESULT CALLBACK FlutterWindow::ViewProcedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  auto self = static_cast<FlutterWindow*>(GetPropW(window, L"BrightonWindow"));
+  if (!self) return DefWindowProcW(window, message, wparam, lparam);
+  if (message == WM_DROPFILES) {
+    self->HandleDrop(reinterpret_cast<HDROP>(wparam));
+    return 0;
+  }
+  return CallWindowProcW(self->view_procedure_, window, message, wparam, lparam);
+}
+
+void FlutterWindow::HandleDrop(HDROP drop) {
+  flutter::EncodableList paths;
+  UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+  for (UINT index = 0; index < count; index++) {
+    UINT length = DragQueryFileW(drop, index, nullptr, 0);
+    std::wstring path(length + 1, L'\0');
+    DragQueryFileW(drop, index, path.data(), length + 1);
+    path.resize(length);
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) continue;
+    std::string utf8(static_cast<size_t>(bytes), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, utf8.data(), bytes, nullptr, nullptr);
+    utf8.resize(static_cast<size_t>(bytes - 1));
+    paths.push_back(flutter::EncodableValue(utf8));
+  }
+  DragFinish(drop);
+  if (drop_channel_ && !paths.empty()) {
+    drop_channel_->InvokeMethod("drop", std::make_unique<flutter::EncodableValue>(paths));
+  }
+}
+
+void FlutterWindow::Compact(double aspect) {
+  HWND window = GetHandle();
+  if (!window || aspect <= 0.1 || aspect > 10) return;
+  if (!compact_) {
+    placement_before_compact_.length = sizeof(placement_before_compact_);
+    GetWindowPlacement(window, &placement_before_compact_);
+    compact_ = true;
+  }
+  if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
+  // the phone at 85% of the work area's height, centred on the monitor the window is on
+  MONITORINFO monitor{sizeof(monitor)};
+  GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+  RECT work = monitor.rcWork;
+  LONG height = static_cast<LONG>((work.bottom - work.top) * 0.85);
+  LONG width = static_cast<LONG>(height * aspect);
+  RECT frame{0, 0, width, height};
+  DWORD style = static_cast<DWORD>(GetWindowLongW(window, GWL_STYLE));
+  DWORD extended = static_cast<DWORD>(GetWindowLongW(window, GWL_EXSTYLE));
+  AdjustWindowRectEx(&frame, style, FALSE, extended);
+  LONG outer_width = frame.right - frame.left, outer_height = frame.bottom - frame.top;
+  LONG left = work.left + ((work.right - work.left) - outer_width) / 2;
+  LONG top = work.top + ((work.bottom - work.top) - outer_height) / 2;
+  SetWindowPos(window, nullptr, left, top, outer_width, outer_height, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void FlutterWindow::RestoreFromCompact() {
+  if (!compact_) return;
+  compact_ = false;
+  SetWindowPlacement(GetHandle(), &placement_before_compact_);
+}
+
 void FlutterWindow::OnDestroy() {
   if (flutter_controller_) {
+    HWND view = flutter_controller_->view()->GetNativeWindow();
+    if (view_procedure_) SetWindowLongPtrW(view, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(view_procedure_));
+    RemovePropW(view, L"BrightonWindow");
+    drop_channel_ = nullptr;
+    window_channel_ = nullptr;
     flutter_controller_ = nullptr;
   }
 
@@ -62,6 +162,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_DROPFILES:
+      HandleDrop(reinterpret_cast<HDROP>(wparam));
+      return 0;
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;

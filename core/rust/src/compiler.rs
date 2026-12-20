@@ -300,6 +300,8 @@ impl Emitter<'_> {
         let operand_pc = pc.wrapping_add(if self.config.thumb == 0 { 8 } else { 4 });
         match instruction {
             Instruction::Alu { op, flags, rd, rn, operand } => {
+                // an arm write to pc interworks, the swift translators take it
+                if rd == 15 && self.config.thumb == 0 && !(8..=11).contains(&op) { return None; }
                 let arithmetic = matches!(op, 2..=7 | 10 | 11);
                 let immediate = if let Operand::Immediate(value, carry) = operand { Some((value, carry)) } else { None };
                 // add and sub of a 12-bit immediate, and the logical ops of an encodable mask, are one instruction. a negated
@@ -598,6 +600,15 @@ impl Emitter<'_> {
                 return Some(true);
             }
             Instruction::Nop => {},
+            // the swift translators take these on arm64
+            Instruction::MultiplyAccumulate { .. } | Instruction::MultiplyLong { .. } | Instruction::Exclusive { .. } |
+            Instruction::ClearExclusive | Instruction::TableBranch { .. } | Instruction::AluShifted { .. } |
+            Instruction::BitInsert { .. } | Instruction::ExtendAdd { .. } | Instruction::BranchToThumb { .. } |
+            Instruction::VectorLogical { .. } | Instruction::VectorAdd { .. } | Instruction::VectorShift { .. } |
+            Instruction::VectorExtract { .. } | Instruction::VectorReverse { .. } | Instruction::VectorImmediate { .. } |
+            Instruction::VectorDuplicate { .. } | Instruction::VectorElements { .. } | Instruction::VectorTransfer { .. } | Instruction::VectorMoveTwo { .. } |
+            Instruction::SaturatingBytes { .. } | Instruction::Extend16 { .. } | Instruction::NeonExtra { .. } | Instruction::VfpExtra { .. } | Instruction::MultiplyHigh { .. } | Instruction::Pack { .. } |
+            Instruction::SupervisorCall | Instruction::StoreReturnState { .. } => return None,
         }
         Some(false)
     }

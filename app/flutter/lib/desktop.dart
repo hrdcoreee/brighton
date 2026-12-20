@@ -43,6 +43,25 @@ class DesktopConsole extends StatefulWidget {
 
 class _DesktopConsoleState extends State<DesktopConsole> {
   late final AppLifecycleListener _lifecycle;
+
+  /// the folder of the running (or last run) guest: its disk.hfs is where dropped apps go
+  String? _activePath;
+  static const _dropChannel = MethodChannel('dev.brighton.app/drop');
+  var _installing = false;
+  Completer<(int, String)>? _installAnswer;
+
+  /// installs one file in the running ios through brighton_keys: the runtime reads the file and sends it, the
+  /// helper runs brighton_ctl. Null when the session ended first
+  Future<(int, String)?> _installLive(DesktopSession session, String path) async {
+    final answer = Completer<(int, String)>();
+    _installAnswer = answer;
+    for (final rune in path.runes) {
+      session.input(_installCharacterEvent, rune & 0xffff, rune >> 16);
+    }
+    session.input(_installEvent, 0, 0);
+    // the app goes over the emulated network and is unpacked in the ios: a large one takes minutes
+    return answer.future.timeout(const Duration(minutes: 10), onTimeout: () => (1, 'no answer from the ios'));
+  }
   final _runtime = TextEditingController(
     text:
         Platform.environment['BRIGHTON_RUNTIME_DIR'] ?? defaultDesktopRuntime(),
@@ -68,6 +87,12 @@ class _DesktopConsoleState extends State<DesktopConsole> {
   DesktopGuest get _selected => _preferences.value.profile;
   DesktopGuest? _activeGuest;
   var _decoding = false;
+  // frames that arrived, were shown, and the time spent turning them into images, logged every 5 s
+  var _framesReceived = 0;
+  var _framesShown = 0;
+  var _decodeMicros = 0;
+  final _frameClock = Stopwatch();
+  final _decodeClock = Stopwatch();
   var _logsOpen = false;
   var _stopping = false;
   var _run = 0;
@@ -76,6 +101,9 @@ class _DesktopConsoleState extends State<DesktopConsole> {
   Size? _swipeSize;
   final _sshPort = ValueNotifier<int?>(null);
   bool _guestView = false;
+
+  /// the compact window: the phone alone, the window shrunk to it (Windows), Esc goes back
+  bool _compact = false;
 
   @override
   void initState() {
@@ -86,6 +114,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
       onResume: _refreshDisk,
     );
     unawaited(_loadPreferences());
+    if (Platform.isWindows) _dropChannel.setMethodCallHandler(_dropped);
     if (widget.startOnLaunch) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _begin();
@@ -463,6 +492,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
               },
             )
           : guest;
+      _activePath = path;
       final profile = guest.isEmpty
           ? selected
           : await DesktopGuest.fromTree(File('$path/tree.bin'));
@@ -479,9 +509,25 @@ class _DesktopConsoleState extends State<DesktopConsole> {
           onEndpoint: (port) {
             if (mounted && _run == run) setState(() => _sshPort.value = port);
           },
+          onClipboard: (text) {
+            if (mounted && _run == run) _clipboardFromIOS(text);
+          },
+          onInstall: (status, message) {
+            final waiting = _installAnswer;
+            _installAnswer = null;
+            if (waiting != null && !waiting.isCompleted) waiting.complete((status, message));
+          },
           onFrame: (frame) {
             if (!mounted || _run != run) return;
             _pendingFrame = frame;
+            _framesReceived++;
+            if (!_frameClock.isRunning) _frameClock.start();
+            if (_frameClock.elapsedMilliseconds >= 5000) {
+              _log('[brighton] display: $_framesReceived frames received, $_framesShown shown, '
+                  'decode ${_decodeMicros ~/ 1000} ms of ${_frameClock.elapsedMilliseconds}\n');
+              _framesReceived = _framesShown = _decodeMicros = 0;
+              _frameClock.reset();
+            }
             _decode();
           },
         ),
@@ -542,6 +588,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
       _frame?.dispose();
       _frame = null;
     });
+    if (_compact) unawaited(_setCompact(false));
     if (failed) _showLogs();
   }
 
@@ -569,6 +616,9 @@ class _DesktopConsoleState extends State<DesktopConsole> {
     if (_decoding || frame == null) return;
     _pendingFrame = null;
     _decoding = true;
+    _decodeClock
+      ..reset()
+      ..start();
     final run = _run;
     ui.decodeImageFromPixels(
       frame.pixels,
@@ -577,6 +627,8 @@ class _DesktopConsoleState extends State<DesktopConsole> {
       ui.PixelFormat.rgba8888,
       (image) {
         _decoding = false;
+        _decodeMicros += _decodeClock.elapsedMicroseconds;
+        _framesShown++;
         if (mounted && _run == run) {
           setState(() {
             _frame?.dispose();
@@ -590,6 +642,201 @@ class _DesktopConsoleState extends State<DesktopConsole> {
     );
   }
 
+  /// the ios screen takes the PC keyboard once it was clicked: what is typed goes to the focused ios text field
+  final _screenFocus = FocusNode(debugLabel: 'ios screen');
+
+  String _say(String russian, String english) =>
+      Localizations.localeOf(context).languageCode == 'en' ? english : russian;
+
+  void _notify(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  /// .ipa files dropped on the window are installed with BrightonDiskTool, which edits the disk of a stopped ios:
+  /// a running one is stopped for it and started again
+  Future<void> _dropped(MethodCall call) async {
+    if (call.method != 'drop' || !mounted || _installing) return;
+    final ipas = [
+      for (final path in (call.arguments as List).cast<String>())
+        if (path.toLowerCase().endsWith('.ipa')) path,
+    ];
+    if (ipas.isEmpty) {
+      _notify(_say('Перетащите файл .ipa, чтобы установить приложение', 'Drop an .ipa file to install the app'));
+      return;
+    }
+    final runtime = _runtime.text.trim();
+    final guest = _guest.text.trim();
+    final path = _session != null && _activePath != null
+        ? _activePath!
+        : guest.isEmpty
+        ? managedDesktopGuestPath(_selected, _dataDirectory) ?? ''
+        : guest;
+    final disk = File('$path/disk.hfs');
+    final tool = File('$runtime/BrightonDiskTool$desktopExecutableSuffix');
+    if (!disk.existsSync() || !tool.existsSync()) {
+      _notify(_say('Нет диска iOS или BrightonDiskTool', 'No iOS disk or BrightonDiskTool'));
+      return;
+    }
+    final names = ipas.map((ipa) => ipa.split(RegExp(r'[\\/]')).last).join(', ');
+    final session = _session;
+    if (session != null) {
+      // first in the running ios, as an ipa installer does it; the helper missing, by restarting the ios
+      setState(() => _installing = true);
+      final left = <String>[];
+      final failed = <String>[];
+      try {
+        for (final ipa in ipas) {
+          final name = ipa.split(RegExp(r'[\\/]')).last;
+          _notify(_say('Устанавливаю $name…', 'Installing $name…'));
+          final result = await _installLive(session, ipa);
+          if (result == null || !mounted || _session != session) return;
+          _log('[brighton] install $name: ${result.$1} ${result.$2}\n');
+          if (result.$1 == 0x30) {
+            _notify(_say('Установлено: $name', 'Installed: $name'));
+          } else if (result.$1 == 0x32) {
+            left.add(ipa);
+          } else {
+            failed.add('$name (${result.$2})');
+          }
+        }
+      } finally {
+        if (mounted) setState(() => _installing = false);
+      }
+      if (failed.isNotEmpty) {
+        _notify(_say('Не удалось: ${failed.join(', ')}', 'Failed: ${failed.join(', ')}'));
+      }
+      if (left.isEmpty || !mounted) return;
+      ipas
+        ..clear()
+        ..addAll(left);
+    }
+    if (session != null) {
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(_say('Установить $names?', 'Install $names?')),
+          content: Text(_say(
+            'iOS перезапустится: приложение ставится на диск выключенной системы.',
+            'iOS will restart: apps are installed on the disk of a stopped system.',
+          )),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: Text(_say('Отмена', 'Cancel'))),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(_say('Установить', 'Install'))),
+          ],
+        ),
+      );
+      if (go != true || !mounted || _session != session) return;
+    }
+    setState(() => _installing = true);
+    try {
+      if (session != null) {
+        await _stop(session);
+        while (mounted && _session != null) {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+      }
+      _notify(_say('Устанавливаю $names…', 'Installing $names…'));
+      final result = await Process.run(tool.path, ['install', disk.path, ...ipas], workingDirectory: runtime);
+      _log('${result.stdout}${result.stderr}');
+      if (result.exitCode == 0) {
+        _notify(_say('Установлено: $names', 'Installed: $names'));
+      } else {
+        _notify(_say('Не удалось установить $names (подробности в логах)', 'Could not install $names (see the logs)'));
+      }
+    } catch (error) {
+      _log('$error\n');
+      _notify(_say('Не удалось установить $names', 'Could not install $names'));
+    } finally {
+      if (mounted) setState(() => _installing = false);
+    }
+    if (mounted && session != null) _begin();
+  }
+
+  /// keys that type nothing, as the function key characters iOS knows them by (U+F700...)
+  static final _functionKeys = <LogicalKeyboardKey, int>{
+    LogicalKeyboardKey.arrowUp: 0xF700,
+    LogicalKeyboardKey.arrowDown: 0xF701,
+    LogicalKeyboardKey.arrowLeft: 0xF702,
+    LogicalKeyboardKey.arrowRight: 0xF703,
+    LogicalKeyboardKey.home: 0xF729,
+    LogicalKeyboardKey.end: 0xF72B,
+    LogicalKeyboardKey.pageUp: 0xF72C,
+    LogicalKeyboardKey.pageDown: 0xF72D,
+    LogicalKeyboardKey.delete: 0xF728,
+    LogicalKeyboardKey.backspace: 8,
+    LogicalKeyboardKey.enter: 10,
+    LogicalKeyboardKey.numpadEnter: 10,
+    LogicalKeyboardKey.tab: 9,
+  };
+
+  KeyEventResult _keyboard(FocusNode node, KeyEvent event) {
+    final session = _session;
+    if (session == null || _stopping || event is KeyUpEvent) return KeyEventResult.ignored;
+    final keyboard = HardwareKeyboard.instance;
+    final shift = keyboard.isShiftPressed ? 1 : 0;
+    if (keyboard.isControlPressed && !keyboard.isAltPressed) {
+      if (event.physicalKey == PhysicalKeyboardKey.keyV) {
+        if (event is KeyDownEvent) unawaited(_pasteFromPC(session));
+        return KeyEventResult.handled;
+      }
+      // Ctrl with an arrow moves by words, as Option does on an iOS keyboard. iOS 6 takes no copy, cut or
+      // select all from a keyboard (its UIKit only knows keys that move or delete): what is copied with the
+      // iOS menu reaches the PC clipboard by itself. Other shortcuts stay with the app
+      final function = _functionKeys[event.logicalKey];
+      if (function != null && function >= 0xF700 && function <= 0xF703) {
+        session.input(_textEvent, function, 4 | shift);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (keyboard.isAltPressed || keyboard.isMetaPressed) return KeyEventResult.ignored;
+    final function = _functionKeys[event.logicalKey];
+    if (function != null) {
+      session.input(_textEvent, function, function >= 0xF700 ? shift : 0);
+      return KeyEventResult.handled;
+    }
+    final character = event.character;
+    if (character == null || character.isEmpty) return KeyEventResult.ignored;
+    var sent = false;
+    for (final rune in character.runes) {
+      if (rune < 0x20 || rune == 0x7f || rune > 0xffff) continue;
+      session.input(_textEvent, rune, 0);
+      sent = true;
+    }
+    return sent ? KeyEventResult.handled : KeyEventResult.ignored;
+  }
+
+  /// Ctrl+V on the ios screen: the PC clipboard goes on the ios pasteboard and is typed where the cursor is
+  Future<void> _pasteFromPC(DesktopSession session) async {
+    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+    if (text == null || text.isEmpty || _session != session || _stopping) return;
+    final runes = text.replaceAll('\r\n', '\n').runes.take(20000).toList();
+    for (final rune in runes) {
+      session.input(_pasteCharacterEvent, rune & 0xffff, rune >> 16);
+    }
+    session.input(_pasteEndEvent, 0, 0);
+    // typed a few hundred characters at a time, so the ios keeps up
+    var count = 0;
+    for (final rune in runes) {
+      if (_session != session || _stopping) return;
+      if (rune > 0xffff) continue;
+      if (rune < 0x20 && rune != 10 && rune != 9) continue;
+      session.input(_textEvent, rune, 0);
+      if (++count % 200 == 0) await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
+  }
+
+  /// text copied in the ios, onto the PC clipboard
+  void _clipboardFromIOS(String text) {
+    if (text.isEmpty) return;
+    unawaited(Clipboard.setData(ClipboardData(text: text)));
+  }
+
+  /// the runtime's input event for one typed character, see tools/desktop/main.c
+  static const _textEvent = 7, _pasteCharacterEvent = 8, _pasteEndEvent = 9;
+  static const _installCharacterEvent = 10, _installEvent = 11;
+
   void _key(int kind) {
     _session?.input(kind, 1, 0);
     _session?.input(kind, 0, 0);
@@ -597,6 +844,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
 
   void _touch(PointerEvent event, int kind, Size size) {
     if (_stopping || _session == null || _frame == null) return;
+    if (kind == 0 && !_screenFocus.hasFocus) _screenFocus.requestFocus();
     if (kind == 0) {
       if (_pointer != null || event.buttons != 1) return;
       _finishSwipe();
@@ -677,6 +925,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
     _frame?.dispose();
     _logs.dispose();
     _sshPort.dispose();
+    _screenFocus.dispose();
     _panelScroll.dispose();
     _performance.dispose();
     _preferences.dispose();
@@ -695,7 +944,10 @@ class _DesktopConsoleState extends State<DesktopConsole> {
       child: LayoutBuilder(
         builder: (context, constraints) {
           final size = constraints.biggest;
-          return Listener(
+          return Focus(
+            focusNode: _screenFocus,
+            onKeyEvent: _keyboard,
+            child: Listener(
             onPointerDown: (event) => _touch(event, 0, size),
             onPointerMove: (event) => _touch(event, 1, size),
             onPointerUp: (event) => _touch(event, 2, size),
@@ -717,6 +969,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
                   ? RawImage(image: frame, fit: BoxFit.fill)
                   : const SizedBox.expand(),
             ),
+          ),
           );
         },
       ),
@@ -986,6 +1239,54 @@ class _DesktopConsoleState extends State<DesktopConsole> {
     );
   }
 
+  Future<void> _setCompact(bool on) async {
+    _finishSwipe();
+    setState(() => _compact = on);
+    if (!Platform.isWindows) return;
+    final frame = _frame;
+    final aspect = desktopDeviceAspect(
+      _activeGuest ?? _selected,
+      landscape: frame != null && frame.width > frame.height,
+    );
+    try {
+      await const MethodChannel('dev.brighton.app/window')
+          .invokeMethod<void>(on ? 'compact' : 'restore', on ? aspect : null);
+    } catch (error) {
+      _log('$error\n');
+    }
+  }
+
+  Widget _buildCompact(BrightonStrings strings) => CallbackShortcuts(
+    bindings: {
+      const SingleActivator(LogicalKeyboardKey.escape): () => _setCompact(false),
+    },
+    child: Focus(
+      autofocus: true,
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(
+          children: [
+            Positioned.fill(child: _screen(strings, fitWindow: true)),
+            Positioned(
+              top: 4,
+              right: 4,
+              child: Opacity(
+                opacity: 0.55,
+                child: IconButton(
+                  tooltip: _say('Обычный режим (Esc)', 'Full window (Esc)'),
+                  visualDensity: VisualDensity.compact,
+                  color: Colors.white,
+                  onPressed: () => _setCompact(false),
+                  icon: const Icon(Icons.close_fullscreen_rounded, size: 18),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+
   void _setGuestView(bool visible) {
     _finishSwipe();
     setState(() => _guestView = visible);
@@ -1023,6 +1324,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
   @override
   Widget build(BuildContext context) {
     final strings = context.strings;
+    if (_compact) return _buildCompact(strings);
     if (_guestView) return _buildGuestView(strings);
     final size = MediaQuery.sizeOf(context);
     final insets = MediaQuery.paddingOf(context);
@@ -1052,6 +1354,12 @@ class _DesktopConsoleState extends State<DesktopConsole> {
               : title,
           blurBackdrop: false,
           actions: [
+            if (_session != null && !_stopping)
+              IconButton(
+                tooltip: _say('Компактный режим: только iPhone (Esc — выход)', 'Compact: the phone alone (Esc to leave)'),
+                onPressed: () => _setCompact(true),
+                icon: const Icon(Icons.phone_iphone_rounded),
+              ),
             if (_session != null && !_stopping)
               IconButton(
                 tooltip: strings.expandGuestView,

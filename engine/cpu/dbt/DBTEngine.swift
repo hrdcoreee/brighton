@@ -239,6 +239,8 @@ final class DBTEngine {
         tlbState.pointee.ram_length = UInt32(truncatingIfNeeded: ram.length)
         tlbState.pointee.ram = cpu.hostAddress(ofPhysicalRAM: ram.base)?.assumingMemoryBound(to: UInt8.self)
         tlbState.pointee.code_pages = UnsafePointer(codePageBitmap)
+        tlbState.pointee.all_tags = cpu.tlbTags
+        tlbState.pointee.used_asids = cpu.usedASIDs
         pageEpoch = .allocate(capacity: ramPages)
         pageEpoch.initialize(repeating: 0, count: ramPages)
         table = .allocate(byteCount: Self.tableBytes, alignment: 32)
@@ -270,7 +272,12 @@ final class DBTEngine {
                            toByteOffset: Context.snippetHelper, as: UInt64.self)
         cpu.codePageBitmap = codePageBitmap
         cpu.codeWriteObserver = self
+        #if arch(x86_64)
+        // the interpreter's floating point runs in the host's default modes, as it did without translation
+        cpu.hostFPCR = nil
+        #else
         cpu.hostFPCR = (readFPCR, writeFPCR)
+        #endif
     }
 
     deinit {
@@ -287,6 +294,37 @@ final class DBTEngine {
     /// the entry stub (`(context, code) -> Void`, C convention), the
     /// dispatcher (next ios pc in w0, Thumb bit in w1), and the exit
     private func emitRuntime() {
+        #if arch(x86_64)
+        emitX64Runtime()
+        #else
+        emitA64Runtime()
+        #endif
+    }
+
+    #if arch(x86_64)
+    // the x64 emitter returns byte offsets instead of arm64 word offsets
+    private func emitX64Runtime() {
+        var layout = brighton_x64_layout()
+        var bytes = [UInt8](repeating: 0, count: 1 << 16)
+        let length = Int(bytes.withUnsafeMutableBufferPointer {
+            brighton_x64_runtime($0.baseAddress, UInt32($0.count), UInt32(ARMv7CPU.tlbEntries), UInt32(Self.tableSets), &layout)
+        })
+        precondition(length > 0, "the x86-64 runtime did not assemble")
+        writeBytes(Array(bytes[0..<length]), at: 0)
+        entryStub = UnsafeRawPointer(region.executable + Int(layout.entry))
+        dispatchWord = Int(layout.dispatch)
+        dispatchLinkWord = Int(layout.dispatch_link)
+        exitWord = Int(layout.exit)
+        interpretWord = Int(layout.interpret)
+        // the dispatcher refills the instruction tlb in rust whatever BRIGHTON_NO_RUST_TLB says, so the state is kept
+        refillThunks = [Int(layout.refill_read), Int(layout.refill_write), Int(layout.refill_execute)]
+        runtimeEnd = (length + 63) & ~63
+        cursor = runtimeEnd
+    }
+
+    #endif
+
+    private func emitA64Runtime() {
         var a = A64Assembler()
         let C = Context.self, H = Host.self
         // Entry
@@ -494,6 +532,12 @@ final class DBTEngine {
         a.ret()
     }
 
+    private func writeBytes(_ bytes: [UInt8], at offset: Int) {
+        region.write(at: offset, length: bytes.count) { base in
+            bytes.withUnsafeBytes { base.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        }
+    }
+
     private func write(_ words: [UInt32], at offset: Int) {
         region.write(at: offset, length: words.count * 4) { base in
             words.withUnsafeBytes { base.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
@@ -605,6 +649,7 @@ final class DBTEngine {
         typealias Entry = @convention(c) (UnsafeMutableRawPointer, UnsafeRawPointer) -> Void
         unsafeBitCast(entryStub, to: Entry.self)(context, code)
         statistics.entries += 1
+        takeTLBInvalidation()
         let rustInterpreted = Int(context.load(fromByteOffset: C.rustInterpreted, as: UInt32.self))
         statistics.rustInterpretedInPlace += rustInterpreted
         statistics.interpretedInPlace += rustInterpreted
@@ -657,9 +702,21 @@ final class DBTEngine {
         context.storeBytes(of: cpu.cp15.ttbr1, toByteOffset: C.ttbr1, as: UInt32.self)
         context.storeBytes(of: cpu.cp15.ttbcr, toByteOffset: C.ttbcr, as: UInt32.self)
         context.storeBytes(of: cpu.cp15.contextID, toByteOffset: C.contextID, as: UInt32.self)
+        let faults = cpu.cp15.faults
+        tlbState.pointee.faults = (faults.0, faults.1, faults.2, faults.3)
+        tlbState.pointee.vectors = cpu.exceptionVectorBaseAddress
         context.storeBytes(of: cpu.cp15.userTTBR0, toByteOffset: C.userTTBR0, as: UInt32.self)
         context.storeBytes(of: cpu.cp15.userTTBCR, toByteOffset: C.userTTBCR, as: UInt32.self)
         context.storeBytes(of: UInt32(0), toByteOffset: C.cp15Dirty, as: UInt32.self)
+    }
+
+    /// pages the rust interpreter invalidated (it leaves the block after one): the cpu forgets what it cached of them
+    @inline(__always)
+    private func takeTLBInvalidation() {
+        if tlbState.pointee.invalidated != 0 {
+            tlbState.pointee.invalidated = 0
+            cpu.noteTLBInvalidated()
+        }
     }
 
     /// translated CPSID and MSR write the control mirror, bank and Thumb changes still use the interpreter
@@ -720,7 +777,7 @@ final class DBTEngine {
         // untimed calls already tried rust before entering the swift fallback
         if Self.timeInterpreted && Self.rustInterpreter && !Self.profileInterpreted {
             let result = brighton_interpret_try(context, expectedNext)
-            if result != 2 { return result }
+            if result != 2 { takeTLBInvalidation(); return result }
         }
         if Self.tallyInterpreted {
             // the registers of the context are the running block's, translated code stored the pc before the call
@@ -894,6 +951,22 @@ final class DBTEngine {
         var table = kinds.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.prefix(lines).map { "\($0.value)\t\($0.key)" }
         if total > shown { table.append("\(total - shown)\tother addresses (\(statistics.interpretedAt.count - hottest.count) of them)") }
         if statistics.interpretedAtDropped > 0 { table.append("\(statistics.interpretedAtDropped)\taddresses over the tally limit") }
+        // the hottest single addresses with their raw instruction, to see which encoding the translator left out
+        table.append("## самые частые адреса: вызовов, адрес, слово")
+        for (key, count) in hottest.prefix(40) {
+            let physical = UInt32(truncatingIfNeeded: key), thumb = key >> 32 & 1 != 0
+            guard let page = ramHost(physical & 0xFFFF_F000) else { continue }
+            let offset = Int(physical & 0xFFF)
+            let word: String
+            if thumb {
+                let hw0 = page.loadUnaligned(fromByteOffset: offset, as: UInt16.self)
+                let hw1: UInt16 = offset <= 0xFFC ? page.loadUnaligned(fromByteOffset: offset + 2, as: UInt16.self) : 0
+                word = "T " + String(hw0, radix: 16) + " " + String(hw1, radix: 16)
+            } else {
+                word = "A " + String(page.loadUnaligned(fromByteOffset: offset & ~3, as: UInt32.self), radix: 16)
+            }
+            table.append("\(count)\t\(["", "deopt ", "in place "][Int(key >> 33 & 3)])\(String(physical, radix: 16))\t\(word)")
+        }
         return table
     }
 
@@ -984,6 +1057,10 @@ final class DBTEngine {
     /// can be translated. Reads nothing of the engine, so it runs on any thread
     static func makeBlock(virtual: UInt32, thumb: Bool, page: UnsafeRawPointer, settings: TranslationSettings,
                           compiler: RustBlockTranslator = RustBlockTranslator(), counter: UnsafeMutablePointer<UInt64>? = nil) -> TranslatedBlock? {
+        #if arch(x86_64)
+        // only the rust compiler emits x86-64
+        return compiler.translate(virtual: virtual, thumb: thumb, page: page, settings: settings)
+        #else
         if Self.rustBlockTranslation, counter == nil,
            let block = compiler.translate(virtual: virtual, thumb: thumb, page: page, settings: settings) { return block }
         var emitter = BlockEmitter(dispatchWord: settings.dispatchWord, dispatchLinkWord: settings.dispatchLinkWord, exitWord: settings.exitWord,
@@ -999,6 +1076,7 @@ final class DBTEngine {
         let words = emitter.finish()
         return TranslatedBlock(words: words, relocations: emitter.relocations, linkSlots: emitter.linkSlots, instructions: translated,
                                successors: emitter.successors)
+        #endif
     }
 
     /// uses a ready worker result or compiles a late demand without waiting, then places it
@@ -1082,7 +1160,11 @@ final class DBTEngine {
         if Self.recordBlocks {
             blockRecords.append((code - UnsafeRawPointer(region.executable), block.words.count * 4, virtual | (thumb ? 1 : 0), block.instructions))
         }
+        #if arch(x86_64)
+        return (code, block.linkSlots.map { $0 + start * 4 }, block.successors)
+        #else
         return (code, block.linkSlots.map { $0 + start }, block.successors)
+        #endif
     }
 
     private func evictChunk(_ chunk: Int) {
@@ -1220,8 +1302,15 @@ final class DBTEngine {
     private func link(slot: Int, to code: UnsafeRawPointer, key: UInt64) {
         guard let owner = slotOwners[slot], translations[owner] != nil,
               let known = translations[key], known == code else { return }
+        #if arch(x86_64)
+        // jmp rel32, the slot is a byte offset
+        let rel = UInt32(truncatingIfNeeded: (code - UnsafeRawPointer(region.executable)) - (slot + 5))
+        writeBytes([0xE9, UInt8(truncatingIfNeeded: rel), UInt8(truncatingIfNeeded: rel >> 8),
+                    UInt8(truncatingIfNeeded: rel >> 16), UInt8(truncatingIfNeeded: rel >> 24)], at: slot)
+        #else
         let delta = (code - UnsafeRawPointer(region.executable)) / 4 - slot
         write([0x1400_0000 | UInt32(truncatingIfNeeded: delta) & 0x03FF_FFFF], at: slot * 4)
+        #endif
         if let old = slotTargets[slot] { linksInto[old]?.removeAll { $0 == slot } }
         slotTargets[slot] = key
         linksInto[key, default: []].append(slot)
@@ -1239,8 +1328,12 @@ final class DBTEngine {
             // a slot of a block in the chunk being reclaimed is overwritten with that chunk, patching it only costs a cache
             // invalidation for code nothing runs again
             if let reclaimed, reclaimed.contains(owner) { continue }
-            // `b` to the next instruction: the slot's unlinked path
+            // a jump to the next instruction: the slot's unlinked path
+            #if arch(x86_64)
+            writeBytes([0xE9, 0, 0, 0, 0], at: slot)
+            #else
             write([0x1400_0001], at: slot * 4)
+            #endif
             statistics.unlinks += 1
         }
         for slot in slotsByKey.removeValue(forKey: key) ?? [] {

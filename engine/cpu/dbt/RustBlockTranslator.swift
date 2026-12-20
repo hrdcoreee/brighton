@@ -26,7 +26,10 @@ final class RustBlockTranslator {
 
     func translate(virtual: UInt32, thumb: Bool, page: UnsafeRawPointer,
                    settings: TranslationSettings) -> TranslatedBlock? {
-        guard settings.snippets[virtual | (thumb ? 1 : 0)] == nil else { return nil }
+        let snippet = settings.snippets[virtual | (thumb ? 1 : 0)]
+        #if !arch(x86_64)
+        guard snippet == nil else { return nil }
+        #endif
         let stops = settings.rustStops[thumb ? 1 : 0], refills = settings.rustRefills
         var input = brighton_compile_config()
         input.page = page.assumingMemoryBound(to: UInt8.self)
@@ -52,7 +55,13 @@ final class RustBlockTranslator {
                 input.stop_count = UInt32(stopList.count)
                 input.refills = refillList.baseAddress
                 input.refill_count = UInt32(refillList.count)
+                #if arch(x86_64)
+                // a snippet's block starts with the call, the arm64 one is made by the swift translator
+                if let snippet { return brighton_x64_compile_snippet_block(&input, &output, UInt32(snippet.index), snippet.exit) }
+                return brighton_x64_compile_block(&input, &output)
+                #else
                 return brighton_compile_block(&input, &output)
+                #endif
             }
         }
         guard compiled == 1 else { return nil }
