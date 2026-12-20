@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+version=$(awk '/^version: / {print $2}' app/flutter/pubspec.yaml)
+name="Brighton-v${version:?missing app version}"
+mkdir -p build/dist
+stage=$(mktemp -d "$PWD/build/dist/macos.XXXXXX")
+mkdir "$stage/image"
+
+python3 -B -m macos --output "$stage/runtime" \
+  --cc "$(xcrun --find clang)" --swift "$(xcrun --find swiftc)" \
+  --graphics "${BRIGHTON_GRAPHICS:?set the path to the native angle sdk}"
+(cd app/flutter && flutter build macos --release)
+app="$stage/image/brighton.app"
+ditto app/flutter/build/macos/Build/Products/Release/brighton.app "$app"
+mv "$stage/runtime" "$app/Contents/MacOS/runtime"
+lipo -verify_arch "$(uname -m)" "$app/Contents/MacOS/brighton"
+lipo -verify_arch "$(uname -m)" "$app/Contents/MacOS/runtime/brighton-desktop"
+codesign --force --sign - \
+  --entitlements app/flutter/macos/Runner/Release.entitlements "$app"
+codesign --verify --deep --strict "$app"
+
+hdiutil create -volname "$name" -srcfolder "$stage/image" -format UDZO "$stage/$name.dmg"
+hdiutil verify "$stage/$name.dmg"
+mv "$stage/$name.dmg" "build/dist/$name.dmg"

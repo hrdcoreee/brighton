@@ -1,0 +1,98 @@
+name: canary
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: linux
+            runner: ubuntu-24.04
+            extension: tar.gz
+          - host: windows
+            runner: windows-2022
+            extension: zip
+          - host: macos
+            runner: macos-15
+            extension: dmg
+          - host: android
+            runner: ubuntu-24.04
+            extension: apk
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: matrix.host == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - if: matrix.host != 'macos'
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.0-release
+          swift-build: 6.4.0-RELEASE
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+      - if: matrix.host == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake pkg-config libgtk-3-dev libssl-dev zlib1g-dev libegl-dev libgles-dev patchelf
+          make BRIGHTON_HOST_CC=clang frame-test
+          bash scripts/canary_linux.sh
+      - if: matrix.host == 'macos'
+        run: |
+          export BRIGHTON_GRAPHICS="$RUNNER_TEMP/angle"
+          python3 scripts/ci_angle.py macos-arm64 "$BRIGHTON_GRAPHICS"
+          bash scripts/canary_macos.sh
+      - if: matrix.host == 'windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:BRIGHTON_GRAPHICS = "$env:RUNNER_TEMP\angle"
+          python scripts/ci_angle.py windows-x64 $env:BRIGHTON_GRAPHICS
+          vcpkg install zlib:x64-windows
+          $env:BRIGHTON_ZLIB = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+          if (-not (Test-Path "$env:BRIGHTON_ZLIB\lib\z.lib")) {
+            Copy-Item "$env:BRIGHTON_ZLIB\lib\zlib.lib" "$env:BRIGHTON_ZLIB\lib\z.lib"
+          }
+          ./scripts/canary_windows.ps1
+      - if: matrix.host == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - if: matrix.host == 'android'
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          export BRIGHTON_NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          export BRIGHTON_SWIFT_SDK=swift-6.4.0-RELEASE_android
+          swift sdk install "https://download.swift.org/swift-6.4.0-release/android-sdk/swift-6.4.0-RELEASE/$BRIGHTON_SWIFT_SDK.artifactbundle.tar.gz" \
+            --checksum 21fb555122a3d801ad943d48df7ebffdd8824de61c25c180bb792d3edaee0b43
+          ANDROID_NDK_HOME="$BRIGHTON_NDK" bash "$HOME/.swiftpm/swift-sdks/$BRIGHTON_SWIFT_SDK.artifactbundle/swift-android/scripts/setup-android-sdk.sh"
+          rustup target add aarch64-linux-android
+          curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz -o openssl.tar.gz
+          echo '809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03  openssl.tar.gz' | sha256sum -c -
+          tar xzf openssl.tar.gz -C "$RUNNER_TEMP"
+          export BRIGHTON_OPENSSL_SOURCE="$RUNNER_TEMP/openssl-3.5.10"
+          export BRIGHTON_OPENSSL="$RUNNER_TEMP/openssl"
+          ./scripts/build_openssl_android.sh
+          bash scripts/canary_android.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: brighton-${{ matrix.host }}
+          path: build/dist/Brighton-v*.${{ matrix.extension }}
+          if-no-files-found: error
