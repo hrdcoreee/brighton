@@ -129,6 +129,9 @@ Directory? desktopGuestData() {
       : Directory('$root/brighton/guests').absolute;
 }
 
+const desktopDiskCapacities = [2, 4, 8, 16];
+const defaultDesktopDiskGiB = 4;
+
 const desktopGuestFiles = ['kernel.macho', 'tree.bin', 'disk.hfs'];
 
 String? managedDesktopGuestPath(DesktopGuest profile, Directory? data) =>
@@ -143,8 +146,12 @@ Future<String> prepareDesktopGuest({
   required String runtime,
   required void Function(String) log,
   required void Function(bool downloading) onPreparation,
+  int diskGiB = defaultDesktopDiskGiB,
   Directory? dataDirectory,
 }) async {
+  if (diskGiB < 1 || diskGiB > 16) {
+    throw RangeError.range(diskGiB, 1, 16, 'diskGiB');
+  }
   final data = dataDirectory ?? desktopGuestData();
   if (data == null)
     throw const FileSystemException('no Brighton guest data directory');
@@ -198,6 +205,8 @@ Future<String> prepareDesktopGuest({
         prep.path,
         '--resources',
         '${source.path}/ios-tools/prebuilt',
+        '--disk-gib',
+        '$diskGiB',
         path,
       ],
       environment: {

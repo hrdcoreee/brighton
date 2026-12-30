@@ -86,6 +86,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
   ui.Image? get _frame => _display.value;
   DesktopFrame? _pendingFrame;
   DesktopGuest get _selected => _preferences.value.profile;
+  int get _diskGiB => _preferences.value.diskGiB;
   DesktopGuest? _activeGuest;
   var _decoding = false;
   // frames that arrived, were shown, and the time spent turning them into images, logged every 5 s
@@ -208,6 +209,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
       scale: value.scale,
       performance: value.performance,
       profile: value.profile,
+      diskGiB: value.diskGiB,
       language: language,
     ));
   }
@@ -226,8 +228,52 @@ class _DesktopConsoleState extends State<DesktopConsole> {
       scale: current.scale,
       performance: current.performance,
       profile: profile,
+      diskGiB: current.diskGiB,
       language: current.language,
     ));
+  }
+
+  void _selectDiskSize(int diskGiB) {
+    final current = _preferences.value;
+    _savePreferences((
+      light: current.light,
+      reduceMotion: current.reduceMotion,
+      scale: current.scale,
+      performance: current.performance,
+      profile: current.profile,
+      diskGiB: diskGiB,
+      language: current.language,
+    ));
+  }
+
+  Future<void> _showDiskSizes() async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (!_canSelectGuest) return;
+    final selected = await showBrightonDialog<int>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text(context.strings.diskSize),
+        children: [
+          for (final size in desktopDiskCapacities)
+            ListTile(
+              selected: size == _diskGiB,
+              leading: Icon(
+                size == _diskGiB
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_unchecked,
+              ),
+              title: Text(context.strings.gibibytes(size)),
+              onTap: () => Navigator.pop(context, size),
+            ),
+        ],
+      ),
+    );
+    if (mounted &&
+        _canSelectGuest &&
+        selected != null &&
+        selected != _diskGiB) {
+      _selectDiskSize(selected);
+    }
   }
 
   Future<void> _showProfiles() async {
@@ -310,6 +356,16 @@ class _DesktopConsoleState extends State<DesktopConsole> {
                             onTap: _canSelectGuest ? _showProfiles : null,
                           ),
                         ),
+                        ListenableBuilder(
+                          listenable: _guest,
+                          builder: (context, _) => ListTile(
+                            leading: const Icon(Icons.storage_outlined),
+                            title: Text(strings.diskSize),
+                            subtitle: Text(strings.gibibytes(value.diskGiB)),
+                            trailing: const Icon(Icons.chevron_right_rounded),
+                            onTap: _canSelectGuest ? _showDiskSizes : null,
+                          ),
+                        ),
                         Padding(
                           padding: const EdgeInsets.all(16),
                           child: Column(
@@ -341,6 +397,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
                             scale: value.scale,
                             performance: value.performance,
                             profile: value.profile,
+                            diskGiB: value.diskGiB,
                             language: value.language,
                           )),
                         ),
@@ -357,6 +414,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
                             scale: value.scale,
                             performance: value.performance,
                             profile: value.profile,
+                            diskGiB: value.diskGiB,
                             language: value.language,
                           )),
                         ),
@@ -391,6 +449,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
                               scale: scale,
                               performance: current.performance,
                               profile: current.profile,
+                              diskGiB: current.diskGiB,
                               language: current.language,
                             ));
                           },
@@ -433,6 +492,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
                             scale: value.scale,
                             performance: performance,
                             profile: value.profile,
+                            diskGiB: value.diskGiB,
                             language: value.language,
                           )),
                         ),
@@ -470,7 +530,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
     setState(() {
       _logs.value = '';
       _performance.value = const [];
-      _starting = _start(runtime, guest, _selected);
+      _starting = _start(runtime, guest, _selected, _diskGiB);
     });
   }
 
@@ -478,6 +538,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
     String runtime,
     String guest,
     DesktopGuest selected,
+    int diskGiB,
   ) async {
     final run = ++_run;
     try {
@@ -486,6 +547,7 @@ class _DesktopConsoleState extends State<DesktopConsole> {
               profile: selected,
               dataDirectory: _dataDirectory,
               runtime: runtime,
+              diskGiB: diskGiB,
               log: _log,
               onPreparation: (downloading) {
                 if (mounted) setState(() => _downloading = downloading);
@@ -1047,6 +1109,29 @@ class _DesktopConsoleState extends State<DesktopConsole> {
     );
   }
 
+  Widget _diskSizePicker(BrightonStrings strings, {required bool enabled}) {
+    return DropdownButtonFormField<int>(
+      key: ValueKey(_diskGiB),
+      initialValue: _diskGiB,
+      isExpanded: true,
+      borderRadius: BorderRadius.circular(20),
+      dropdownColor: Theme.of(context).colorScheme.surfaceContainerHigh,
+      decoration: InputDecoration(labelText: strings.diskSize),
+      items: [
+        for (final size in desktopDiskCapacities)
+          DropdownMenuItem(
+            value: size,
+            child: Text(strings.gibibytes(size)),
+          ),
+      ],
+      onChanged: enabled
+          ? (size) {
+              if (size != null) _selectDiskSize(size);
+            }
+          : null,
+    );
+  }
+
   Widget _panel(BrightonStrings strings, {required bool horizontal}) {
     final running = _session != null;
     final busy = _starting != null || _stopping;
@@ -1094,9 +1179,13 @@ class _DesktopConsoleState extends State<DesktopConsole> {
             ),
             const SizedBox(height: 12),
           ],
-          if (!custom)
-            _guestPicker(strings, enabled: !busy)
-          else
+          if (!custom) ...[
+            _guestPicker(strings, enabled: !busy),
+            if (!_diskReady) ...[
+              const SizedBox(height: 12),
+              _diskSizePicker(strings, enabled: !busy),
+            ],
+          ] else
             Text(
               _guest.text.trim(),
               maxLines: 2,

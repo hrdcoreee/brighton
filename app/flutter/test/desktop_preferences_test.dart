@@ -13,7 +13,7 @@ void main() {
     final file = File('${directory.path}/brighton/console.json');
     expect(await readDesktopPreferences(file), desktopDefaults);
     await file.parent.create(recursive: true);
-    await file.writeAsString('{"light":false,"scale":100}');
+    await file.writeAsString('{"light":false,"scale":100,"diskGiB":99}');
     expect(await readDesktopPreferences(file), desktopDefaults);
     const changed = (
       light: true,
@@ -21,6 +21,7 @@ void main() {
       scale: 75,
       performance: false,
       profile: DesktopGuest.ios5,
+      diskGiB: 8,
       language: 'ru',
     );
     await writeDesktopPreferences(file, changed);
@@ -52,6 +53,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(SimpleDialog), findsNothing);
     expect(tall, findsOneWidget);
+    final diskSize = find.widgetWithText(ListTile, 'Disk size');
+    expect(diskSize, findsOneWidget);
+    expect(find.descendant(of: diskSize, matching: find.text('4 GiB')), findsOneWidget);
+    await tester.tap(diskSize);
+    await tester.pumpAndSettle();
+    expect(find.byType(SimpleDialog), findsOneWidget);
+    await tester.tap(find.text('8 GiB'));
+    await tester.pumpAndSettle();
+    expect(find.byType(SimpleDialog), findsNothing);
+    expect(find.descendant(of: diskSize, matching: find.text('8 GiB')), findsOneWidget);
     expect(find.text('Terminal and SSH'), findsOneWidget);
     expect(
       tester

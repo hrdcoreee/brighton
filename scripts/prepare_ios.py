@@ -26,7 +26,13 @@ FIRMWARES = {
 }
 
 
-def prepare(ipsw, executable, resources, output):
+def _validate_disk_gib(disk_gib):
+    if disk_gib is not None and (isinstance(disk_gib, bool) or not isinstance(disk_gib, int) or not 1 <= disk_gib <= 16):
+        raise ValueError('disk size must be between 1 and 16 GiB')
+
+
+def prepare(ipsw, executable, resources, output, disk_gib=None):
+    _validate_disk_gib(disk_gib)
     if output.exists():
         raise ValueError('output already exists')
     with ipsw.open('rb') as source:
@@ -52,14 +58,18 @@ def prepare(ipsw, executable, resources, output):
                         shutil.copyfileobj(stream, destination, 1 << 20)
             cydia = components / 'cydia'
             stage_cydia(cydia)
-            subprocess.run([str(executable.resolve()), str(components), str(resources.resolve()),
-                            str(output.resolve()), str(cydia), device], check=True)
+            command = [str(executable.resolve()), str(components), str(resources.resolve()),
+                       str(output.resolve()), str(cydia), device]
+            if disk_gib is not None:
+                command.append(str(disk_gib))
+            subprocess.run(command, check=True)
     for name in ('kernel.macho', 'tree.bin', 'disk.hfs'):
         with (output / name).open('rb') as source:
             print(hashlib.file_digest(source, 'sha256').hexdigest(), name)
 
 
-def download(build, output, cache, executable, resources):
+def download(build, output, cache, executable, resources, disk_gib=None):
+    _validate_disk_gib(disk_gib)
     if output.exists():
         raise ValueError('output already exists')
     *_, size, digest, path = FIRMWARES[build]
@@ -87,7 +97,10 @@ def download(build, output, cache, executable, resources):
     print('brighton-prepare disk', flush=True)
     with tempfile.TemporaryDirectory(prefix='guest-', dir=output.parent) as scratch:
         staged = pathlib.Path(scratch) / build
-        prepare(ipsw, executable, resources, staged)
+        if disk_gib is None:
+            prepare(ipsw, executable, resources, staged)
+        else:
+            prepare(ipsw, executable, resources, staged, disk_gib=disk_gib)
         if output.exists():
             raise ValueError('output already exists')
         staged.rename(output)
@@ -101,10 +114,15 @@ if __name__ == '__main__':
     parser.add_argument('output', type=pathlib.Path)
     parser.add_argument('--executable', type=pathlib.Path, required=True)
     parser.add_argument('--resources', type=pathlib.Path, default=pathlib.Path('ios-tools/prebuilt'))
+    parser.add_argument('--disk-gib', type=int)
     arguments = parser.parse_args()
+    if arguments.disk_gib is not None and not 1 <= arguments.disk_gib <= 16:
+        parser.error('--disk-gib must be between 1 and 16')
     if arguments.download is not None and arguments.cache is not None and arguments.ipsw is None:
-        download(arguments.download, arguments.output, arguments.cache, arguments.executable, arguments.resources)
+        download(arguments.download, arguments.output, arguments.cache, arguments.executable, arguments.resources,
+                 disk_gib=arguments.disk_gib)
     elif arguments.download is None and arguments.ipsw is not None:
-        prepare(arguments.ipsw, arguments.executable, arguments.resources, arguments.output)
+        prepare(arguments.ipsw, arguments.executable, arguments.resources, arguments.output,
+                disk_gib=arguments.disk_gib)
     else:
         parser.error('pass an IPSW or --download BUILD with --cache')

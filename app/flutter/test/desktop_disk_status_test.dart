@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:brighton/desktop.dart';
@@ -30,6 +31,7 @@ void main() {
       expect(find.text('640 × 960 · armv7'), findsOneWidget);
       expect(find.text('Disk has not been prepared'), findsNothing);
       expect(find.text('iOS setup'), findsNothing);
+      expect(find.text('Disk size'), findsNothing);
 
       File('${guest.path}/disk.hfs').deleteSync();
       await tester.pumpWidget(const SizedBox());
@@ -44,6 +46,24 @@ void main() {
       expect(find.text('iOS setup'), findsOneWidget);
       expect(find.text('Disk ready to start'), findsNothing);
       expect(find.text('Disk has not been prepared'), findsOneWidget);
+      expect(find.text('Disk size'), findsOneWidget);
+      expect(find.text('4 GiB'), findsOneWidget);
+
+      await tester.tap(find.text('4 GiB'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('8 GiB').last);
+      await tester.pumpAndSettle();
+      expect(find.text('8 GiB'), findsOneWidget);
+      for (var i = 0; i < 50 && !preferences.existsSync(); i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(preferences.existsSync(), isTrue);
+      final saved =
+          jsonDecode(preferences.readAsStringSync()) as Map<String, dynamic>;
+      expect(saved['diskGiB'], 8);
     },
   );
 }

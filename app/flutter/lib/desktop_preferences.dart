@@ -9,6 +9,7 @@ typedef DesktopPreferences = ({
   int scale,
   bool performance,
   DesktopGuest profile,
+  int diskGiB,
   String language,
 });
 
@@ -18,6 +19,7 @@ const desktopDefaults = (
   scale: 100,
   performance: true,
   profile: DesktopGuest.ios6,
+  diskGiB: defaultDesktopDiskGiB,
   language: '',
 );
 
@@ -58,6 +60,10 @@ Future<DesktopPreferences> readDesktopPreferences(File? file) async {
         orElse: () => desktopDefaults.profile,
       ),
     ),
+    diskGiB: data['diskGiB'] is int &&
+            desktopDiskCapacities.contains(data['diskGiB'])
+        ? data['diskGiB'] as int
+        : desktopDefaults.diskGiB,
   );
 }
 
@@ -79,6 +85,7 @@ Future<void> writeDesktopPreferences(
         'scale': value.scale,
         'performance': value.performance,
         'profile': value.profile.name,
+        'diskGiB': value.diskGiB,
         'language': value.language,
       }),
       flush: true,
