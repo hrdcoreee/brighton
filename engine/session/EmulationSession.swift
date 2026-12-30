@@ -266,9 +266,7 @@ final class EmulationSession {
         if desktopLink {
             BrightonDesktopLink.install(on: cpu, report: { [weak self] in self?.recordDiagnostic($0) })
         }
-        if Self.collectingData {
-            BrightonIOSLaunches.install(on: cpu, launches: entries.launches, report: { [weak self] in self?.recordLaunch(kind: $0, path: $1) })
-        }
+        BrightonIOSLaunches.install(on: cpu, launches: entries.launches, report: { [weak self] in self?.recordLaunch(kind: $0, path: $1) })
         platform.i2s0.report = { [weak self] in self?.recordDiagnostic($0) }
         platform.cdma.log = { [weak self] message in
             if message.contains("not modeled") || message.contains("failed") { self?.recordDiagnostic(message) }
@@ -665,8 +663,18 @@ final class EmulationSession {
                 continue
             }
             if let shutdown = entries.shutdown, cpu.hitBreakpoint == shutdown {
-                recordDiagnostic(String(format: "ios boot(): paniced=%u howto=%08x", cpu.registers[0], cpu.registers[1]))
-                finalState = cpu.registers[1] & Self.haltFlag != 0 ? .shutDown : .restarting
+                let r0 = cpu.registers[0], r1 = cpu.registers[1], r2 = cpu.registers[2]
+                let command = r2 >= device.kernelVirtualBase ? readCString(atKernelVirtual: r2) : ""
+                let msg = newKernelMessages()
+                let tail = msg.isEmpty ? "" : String(msg.suffix(512)).replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " | ")
+                lock.lock()
+                let recent = launchLines.suffix(24).joined(separator: " ; ")
+                lock.unlock()
+                recordDiagnostic(String(format: "ios boot(): paniced=%u howto=%08x r2=%08x lr=%08x sp=%08x",
+                    r0, r1, r2, cpu.registers.lr, cpu.registers.sp) + " cmd='\(command)'")
+                if !tail.isEmpty { recordDiagnostic("ios boot() msgbuf: " + tail) }
+                if !recent.isEmpty { recordDiagnostic("ios boot() launches: " + recent) }
+                finalState = r1 & Self.haltFlag != 0 ? .shutDown : .restarting
                 break
             }
             if let hit = cpu.hitBreakpoint, let register = entries.panic[hit] {

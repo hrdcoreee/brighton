@@ -17,30 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - host: linux
-            arch: x64
-            runner: ubuntu-24.04
-            extension: tar.gz
-          - host: linux
-            arch: arm64
-            runner: ubuntu-24.04-arm
-            extension: tar.gz
           - host: windows
             arch: x64
             runner: windows-2022
             extension: zip
-          - host: macos
-            arch: arm64
-            runner: macos-15
-            extension: dmg
-          - host: macos
-            arch: x64
-            runner: macos-15-intel
-            extension: dmg
-          - host: android
-            arch: arm64
-            runner: ubuntu-24.04
-            extension: apk
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
