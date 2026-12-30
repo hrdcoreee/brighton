@@ -6,7 +6,8 @@ public enum BrightonIOSPreparation {
         let keys = ReferenceFirmwareKeys.keys(for: device)
         let services = device.services
         try services.validate(options?.flags ?? services.supportedOptions)
-        if let options, options.bytes > services.maximumDiskBytes {
+        let diskBytes = options?.bytes ?? BrightonDiskOptions.defaultBytes
+        if diskBytes > services.maximumDiskBytes {
             throw HFSPlusError.unsupported("guest firmware supports disks up to \(services.maximumDiskBytes >> 30) GiB")
         }
         let manager = FileManager.default
@@ -95,7 +96,7 @@ public enum BrightonIOSPreparation {
             try builder.installFile(BrightonDiskOptions.path, contents: Array(plist), owner: 0, group: 0, mode: 0o644)
         }
         let diskURL = output.appendingPathComponent("disk.hfs")
-        try builder.write(to: diskURL, freeSpace: RootFilesystemRecipe.freeSpace, maximumVolumeBytes: options?.bytes)
+        try builder.write(to: diskURL, freeSpace: RootFilesystemRecipe.freeSpace, maximumVolumeBytes: diskBytes)
         let verified = try RootFilesystemBuilder(volume: HFSPlusVolume(source: FileVolumeSource(url: diskURL)))
         _ = try verified.contents(of: "/sbin/launchd")
         _ = try verified.contents(of: "/private/etc/fstab")

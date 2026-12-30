@@ -195,6 +195,14 @@ final class BrightonPreparationTests: XCTestCase {
         XCTAssertThrowsError(try BrightonDiskOptions(bytes: 2 << 30, flags: 256))
     }
 
+    func testDefaultDiskCapacityIsValidForAllDevices() throws {
+        XCTAssertEqual(BrightonDiskOptions.defaultBytes, 4 << 30)
+        XCTAssertEqual(try BrightonDiskOptions(bytes: BrightonDiskOptions.defaultBytes, flags: BrightonDiskOptions.all).bytes, 4 << 30)
+        for device in BrightonDevice.all {
+            XCTAssertLessThanOrEqual(BrightonDiskOptions.defaultBytes, device.services.maximumDiskBytes)
+        }
+    }
+
     func testRecipePreservesFirmwareLanguages() throws {
         guard let path = ProcessInfo.processInfo.environment["BRIGHTON_LANGUAGE_ROOTFS"] else {
             throw XCTSkip("set BRIGHTON_LANGUAGE_ROOTFS to the original decrypted root filesystem")

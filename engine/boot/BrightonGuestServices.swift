@@ -38,7 +38,7 @@ struct BrightonGuestServices: Equatable {
         let network = flags & BrightonDiskOptions.network != 0
         let packages = flags & BrightonDiskOptions.cydia != 0
         if packages {
-            if ios5 { try RootFilesystemRecipe.makeRoomForCydiaIOS5(in: builder, capacity: options?.bytes ?? builder.volumeBytes) }
+            if ios5 { try RootFilesystemRecipe.makeRoomForCydiaIOS5(in: builder, capacity: options?.bytes ?? BrightonDiskOptions.defaultBytes) }
             try BrightonCydiaBootstrap.install(from: cydia, into: builder,
                 certificates: flags & BrightonDiskOptions.certificates != 0, firmware: firmware)
         } else if flags & BrightonDiskOptions.certificates != 0 {

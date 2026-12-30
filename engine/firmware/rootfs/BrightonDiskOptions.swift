@@ -12,6 +12,8 @@ public struct BrightonDiskOptions {
         fastBoot: UInt32 = 8, interfaceArtwork: UInt32 = 16, statusBarName: UInt32 = 32
     /// what an unmarked disk is assumed to want
     public static let all: UInt32 = 63
+    /// default sparse disk capacity when a caller does not specify one
+    public static let defaultBytes: UInt64 = 4 << 30
     // old bit 64 removed fonts and input languages, bit 128 marked the opt-in host gl driver. disks and
     // callers of earlier builds still carry them, so they are accepted and dropped
     static let permitted: UInt32 = 255, retired: UInt32 = 64 | 128
