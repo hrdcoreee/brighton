@@ -1,7 +1,9 @@
 import hashlib
 import io
+import json
 import pathlib
 import sys
+import tempfile
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -48,3 +50,19 @@ class PackageDownloadTests(unittest.TestCase):
         ]) as open_url:
             self.assertEqual(stage_cydia.download_package(self.package), self.data)
         self.assertEqual(open_url.call_count, 2)
+
+    def test_bootstrap_script_normalizes_crlf_to_lf(self):
+        with tempfile.TemporaryDirectory() as loc:
+            root = pathlib.Path(loc)
+            cydia = root / 'ios-tools' / 'cydia'
+            cydia.mkdir(parents=True)
+            (cydia / 'packages.json').write_text('[]', encoding='utf-8')
+            (cydia / 'bootstrap.sh').write_bytes(b'#!/bin/bash\r\nset -euo pipefail\r\n')
+            output = root / 'stage'
+            with patch.object(stage_cydia, 'ROOT', root):
+                stage_cydia.stage(output, root / 'cache')
+            manifest = json.loads((output / 'manifest.json').read_text(encoding='utf-8'))
+            entry = next(item for item in manifest if item['path'] == '/usr/libexec/brighton-cydia/bootstrap')
+            staged = (output / entry['source']).read_bytes()
+            self.assertNotIn(b'\r', staged)
+            self.assertEqual(staged, b'#!/bin/bash\nset -euo pipefail\n')

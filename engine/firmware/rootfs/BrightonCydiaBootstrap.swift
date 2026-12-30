@@ -181,6 +181,18 @@ enum BrightonCydiaBootstrap {
         }
     }
 
+    // Windows checkouts without eol=lf wrote CRLF into bootstrap, causing bash to reject `set -euo pipefail\r`
+    @discardableResult
+    static func repairBootstrapLineEndings(in builder: RootFilesystemBuilder) throws -> Bool {
+        let bootstrap = "/usr/libexec/brighton-cydia/bootstrap"
+        let ready = "/private/var/lib/brighton/cydia-ready"
+        guard builder.contains(bootstrap), !builder.contains(ready) else { return false }
+        let original = try builder.contents(of: bootstrap)
+        guard original.contains(0x0D) else { return false }
+        try builder.replaceContents(of: bootstrap, with: original.filter { $0 != 0x0D })
+        return true
+    }
+
     // on 9B206 gssc waits for the graphics service during the first boot, blocking firmware.sh
     @discardableResult
     static func installIOS5CapabilitySnapshot(in builder: RootFilesystemBuilder) throws -> Bool {
@@ -246,6 +258,7 @@ enum BrightonCydiaBootstrap {
         let servicesChanged = try device.services.firmware == .ios3 && RootFilesystemRecipe.installIOS3Services(in: builder,
             networkDaemon: flags & BrightonDiskOptions.network == 0 ? nil : Array(BrightonIOS3Resources.netd()))
         let ios5 = device.services.ios5
+        let bootstrapChanged = try repairBootstrapLineEndings(in: builder)
         let capabilitiesChanged = try ios5 && installIOS5CapabilitySnapshot(in: builder)
         let activationChanged = try device.services.firmware == .ios3 && RootFilesystemRecipe.applyHactivation(
             to: builder, site: RootFilesystemRecipe.lockdowndIOS3Activation, build: "7C145")
@@ -282,7 +295,7 @@ enum BrightonCydiaBootstrap {
         // only known render-server jobs are migrated to the matching host GL driver
         let graphics = try RootFilesystemRecipe.hardwareGraphics(in: builder)
         let registration = try (device.services.firmware == .ios6) || !BrightonApplicationRegistration.update(in: builder)
-        if (!cydia || builder.contains("/.cydia_no_stash")) && trust && !nameChanged && apt && ssh && ctl && sources && methods && graphics && registration && keys && !activationChanged && !servicesChanged && !stashingChanged && !capabilitiesChanged { return false }
+        if (!cydia || builder.contains("/.cydia_no_stash")) && trust && !nameChanged && apt && ssh && ctl && sources && methods && graphics && registration && keys && !activationChanged && !servicesChanged && !stashingChanged && !bootstrapChanged && !capabilitiesChanged { return false }
         if cydia {
             try preventStashing(in: builder)
             if !apt { try configureAPT(in: builder) }
@@ -309,6 +322,7 @@ enum BrightonCydiaBootstrap {
                   (try RootFilesystemRecipe.hardwareGraphics(in: verified)),
                   (try !cydia || !sourcesNeedRepair(in: verified)),
                   (try !cydia || BrightonAptMethods.isInstalled(in: verified, firmware: device.services.firmware)),
+                  (try !bootstrapChanged || !verified.contents(of: "/usr/libexec/brighton-cydia/bootstrap").contains(0x0D)),
                   (try !nameChanged || verified.contents(of: namePath) == builder.contents(of: namePath)),
                   verified.fileCount == builder.fileCount else { throw HFSPlusError.corrupt("Cydia repair verification") }
             let output = try FileHandle(forWritingTo: temporary)
@@ -373,6 +387,7 @@ enum BrightonCydiaBootstrap {
             }
         }
         if firmware == .ios3 { try preventIOS3PackageStashing(in: builder) }
+        try repairBootstrapLineEndings(in: builder)
         if firmware == .ios5 { try installIOS5CapabilitySnapshot(in: builder) }
         for path in ["/var/lib/dpkg/updates", "/var/lib/dpkg/triggers", "/var/lib/cydia", "/var/log"] {
             try directory(path)
