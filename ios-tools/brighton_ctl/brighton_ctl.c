@@ -326,10 +326,10 @@ static void clear_launch_services_cache(void) {
     if (closedir(directory) != 0) die("cannot close " CACHES ": %s", strerror(errno));
 }
 
-/* uicache handles the installation map; clearing LaunchServices forces SpringBoard to pick up changes */
+/* uicache handles the installation map, but on iOS 6 it leaves a stale LaunchServices-*.csstore
+   without newly registered User apps; clearing it afterwards forces iOS to rebuild it cleanly */
 static void refresh(void) {
     if (access("/usr/bin/uicache", X_OK) != 0) die("application registration needs uikittools from Cydia");
-    clear_launch_services_cache();
     pid_t child = fork();
     if (child < 0) die("cannot start uicache: %s", strerror(errno));
     if (child == 0) {
@@ -345,6 +345,7 @@ static void refresh(void) {
     do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
     if (waited < 0) die("cannot wait for uicache: %s", strerror(errno));
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) die("uicache failed: %d", status);
+    clear_launch_services_cache();
 }
 
 /* the installation cache springboard lists apps from: System for /Applications, User for installed apps */
